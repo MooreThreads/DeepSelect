@@ -27,6 +27,9 @@ _TWO_STAGE_PARTS = 16
 _PERSIST_MAX_ROWS = 8
 _PERSIST_MIN_WIDTH = 16384  # the sampler's real widths are 128K/129280
 _PERSIST_MAX_TOPK = 2048
+_PERSIST_1024_MIN_ELEMS_PER_CTA = 8192
+_PERSIST_SHORT_MAX_WIDTH = 32768
+_PERSIST_SHORT_MAX_TOPK = 512
 
 
 @functools.lru_cache(maxsize=None)
@@ -143,8 +146,30 @@ def launch_topk_bf16(
         )
         else None
     )
+    if (
+        parts is not None
+        and width <= _PERSIST_SHORT_MAX_WIDTH
+        and topk <= _PERSIST_SHORT_MAX_TOPK
+        and _device_capability(
+            input.device.index
+            if input.device.index is not None
+            else torch.musa.current_device()
+        )
+        == (3, 1)
+    ):
+        parts = None
     if parts is not None:
         threads = 256 if rows == 1 else 1024
+        if (
+            rows == 1
+            and width >= parts * _PERSIST_1024_MIN_ELEMS_PER_CTA
+            and _device_capability(
+                input.device.index
+                if input.device.index is not None
+                else torch.musa.current_device()
+            ) == (3, 1)
+        ):
+            threads = 1024
         scratch = _get_scratch(
             _persist_scratch_cache,
             input.device,
