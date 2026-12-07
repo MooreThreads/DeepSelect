@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 import os
 import subprocess
 import sys
@@ -230,6 +231,37 @@ def _run_native_cpp_adversarial_cases() -> None:
     _assert_indices_select_topk(
         torch.full((1, width), 2.0, dtype=torch.bfloat16, device="musa")
     )
+
+    # Exactly k keys share the selected high 12 bits, but not their low nibble.
+    k = 512
+    for rows, width in ((9, 65536), (128, 1 << 20)):
+        row = torch.full((width,), 2.25, dtype=torch.bfloat16, device="cpu")
+        row[-k::2] = 2.5
+        row[-k + 1::2] = 2.515625
+        expected = row.topk(k).indices.sort().values.to(torch.int32)
+        scores = row.to("musa").expand(rows, -1).contiguous()
+        ends = torch.full((rows,), width, dtype=torch.int32, device="musa")
+        output = torch.full((rows, k), -1, dtype=torch.int32, device="musa")
+        run_topk = partial(
+            deep_select.topk,
+            scores,
+            k,
+            end=ends,
+            output_idx=output,
+            indices_type=torch.int32,
+            return_value=False,
+            abort_when_nan_found=False,
+        )
+        run_topk()
+        actual = output.cpu()
+        wrong_rows = actual.sort(dim=1).values.ne(expected).any(dim=1)
+        assert not wrong_rows.any(), (
+            f"BF16 top-{k}, {rows} x {width}: {wrong_rows.sum().item()} wrong rows, "
+            f"{(actual == -1).sum().item()} unwritten indices"
+        )
+        if rows == 9:
+            names = kk.bench(run_topk, num_tests=1, flush_l2=False).get_kernel_names()
+            assert any("topk_bf16_compact12_kernel" in name for name in names), names
 
     bf16_compact_width = 131072
     bf16_low_entropy = pattern.repeat(

@@ -131,7 +131,8 @@ __device__ __forceinline__ void warp_select(
   if (target <= 0) {
     if (lane == 0) {
       *threshold = 0;
-      *remain = wanted;
+      // All bins are selected; only bin zero ties at the threshold.
+      *remain = bins[0];
     }
     return;
   }
