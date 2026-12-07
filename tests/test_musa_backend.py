@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from functools import partial
 import os
 import subprocess
 import sys
@@ -241,7 +242,8 @@ def _run_native_cpp_adversarial_cases() -> None:
         scores = row.to("musa").expand(rows, -1).contiguous()
         ends = torch.full((rows,), width, dtype=torch.int32, device="musa")
         output = torch.full((rows, k), -1, dtype=torch.int32, device="musa")
-        deep_select.topk(
+        run_topk = partial(
+            deep_select.topk,
             scores,
             k,
             end=ends,
@@ -250,12 +252,16 @@ def _run_native_cpp_adversarial_cases() -> None:
             return_value=False,
             abort_when_nan_found=False,
         )
+        run_topk()
         actual = output.cpu()
         wrong_rows = actual.sort(dim=1).values.ne(expected).any(dim=1)
         assert not wrong_rows.any(), (
             f"BF16 top-{k}, {rows} x {width}: {wrong_rows.sum().item()} wrong rows, "
             f"{(actual == -1).sum().item()} unwritten indices"
         )
+        if rows == 9:
+            names = kk.bench(run_topk, num_tests=1, flush_l2=False).get_kernel_names()
+            assert any("topk_bf16_compact12_kernel" in name for name in names), names
 
     bf16_compact_width = 131072
     bf16_low_entropy = pattern.repeat(

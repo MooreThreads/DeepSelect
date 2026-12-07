@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+- MUSA: fix unwritten BF16 compact12 top-k indices when all keys in the cutoff bucket are selected.
+
 ## 0.0.2 — 2026-11-25
 
 ### Added
