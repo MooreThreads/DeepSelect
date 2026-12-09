@@ -847,6 +847,33 @@ def _run_native_sample_survivor_cases() -> None:
         rtol=0,
         atol=0,
     )
+    del shifted, graph_output, selected
+
+    mid_x = torch.randn(256, 65536, dtype=torch.float32, device="musa")
+    for indices_type in (torch.int32, torch.int64):
+        for sorted_value, return_value in (
+            (False, False),
+            (False, True),
+            (True, True),
+        ):
+            _check_fp32_two_stage(
+                mid_x,
+                512,
+                sorted_value=sorted_value,
+                return_value=return_value,
+                indices_type=indices_type,
+            )
+    mid_x[:, 17] = float("nan")
+    _, mid_nan = deep_select.topk(
+        mid_x,
+        512,
+        sorted=True,
+        indices_type=torch.int32,
+        return_value=True,
+        abort_when_nan_found=False,
+    )
+    assert torch.all(mid_nan[:, 0] == 0x3F3F3F3F).item()
+    del mid_x, mid_nan
 
 
 def _run_native_bf16_sample_survivor_cases() -> None:

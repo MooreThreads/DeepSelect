@@ -17,8 +17,10 @@
   single-kernel path.
 - MUSA: extend FP32 fused value sort to `k <= 1024` with bitonic fallback,
   widen compact12 `topk` bound to `(0, 4096]`, optimize large-batch BF16/FP32
-  sample-survivor and compact12 kernels, streamline Python host dispatch, and
-  remove the unused TME survivor kernel and `mutlass` include dependency.
+  sample-survivor (including `rows >= 256`, `width >= 65536` with 256-thread
+  tuning for `width == 65536`) and compact12 kernels, streamline Python host
+  dispatch, and remove the unused TME survivor kernel and `mutlass` include
+  dependency.
 
 ## 0.0.2 — 2026-11-25
 

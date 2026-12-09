@@ -2234,10 +2234,21 @@ bool launch_topk_fp32_typed(
     float value_fill, int topk, bool return_value, bool sort_by_value,
     musaStream_t stream) {
   const bool use_sample_survivor =
-      rows >= 512 && width >= 129280 && topk == 512 && end_ptr == nullptr &&
+      rows >= 256 && width >= 65536 && topk == 512 && end_ptr == nullptr &&
       input_stride == width;
   if (use_sample_survivor) {
-    if (sort_by_value)
+    if (width == 65536) {
+      if (sort_by_value)
+        topk_fp32_sample_survivor_kernel<256, OutIndexT, true>
+            <<<rows, 256, 0, stream>>>(
+                input_ptr, output_ptr, width, input_stride, output_stride,
+                values, value_stride, return_value);
+      else
+        topk_fp32_sample_survivor_kernel<256, OutIndexT, false>
+            <<<rows, 256, 0, stream>>>(
+                input_ptr, output_ptr, width, input_stride, output_stride,
+                values, value_stride, return_value);
+    } else if (sort_by_value)
       topk_fp32_sample_survivor_kernel<512, OutIndexT, true>
           <<<rows, 512, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride, values,
