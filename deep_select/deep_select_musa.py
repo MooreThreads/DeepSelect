@@ -8,6 +8,14 @@ from typing import Optional
 import torch
 import torch_musa
 
+from .musa_cpp import (
+    launch_output_idx_offset,
+    launch_sort_output,
+    launch_sort_output_fused,
+    launch_topk_bf16,
+    launch_topk_fp32,
+)
+
 
 _INPUT_ALIGNMENT_BYTES = 32
 _OUTPUT_ALIGNMENT_BYTES = 32
@@ -47,13 +55,6 @@ def _check_tensor(
         _check(tensor.stride(-1) == 1, f"{name}'s last dimension must be contiguous")
 
 
-def _check_row_alignment(name: str, tensor: torch.Tensor, alignment: int) -> None:
-    _check(
-        tensor.stride(0) * tensor.element_size() % alignment == 0,
-        f"{name}.stride(0) must be a multiple of {alignment} bytes",
-    )
-
-
 def _can_use_fast_path(
     input: torch.Tensor,
     topk: int,
@@ -90,14 +91,6 @@ def _launch_fast_path(
     idx_oob_fill_value: int,
     value_oob_fill_value: float,
 ) -> None:
-    from .musa_cpp import (
-        launch_output_idx_offset,
-        launch_sort_output,
-        launch_sort_output_fused,
-        launch_topk_bf16,
-        launch_topk_fp32,
-    )
-
     sorted_in_kernel = False
     if input.dtype == torch.bfloat16:
         launch_topk_bf16(
@@ -285,85 +278,90 @@ def topk(
     return_value: bool,
     abort_when_nan_found: bool,
 ) -> None:
-    _check(input.device.type == "musa", "input must be a MUSA tensor")
-    _check(input.dim() == 2, "input must be a 2-D tensor")
+    dev = input.device
+    if dev.type != "musa":
+        raise RuntimeError("input must be a MUSA tensor")
+    if input.dim() != 2:
+        raise RuntimeError("input must be a 2-D tensor")
     batch_size, vocab_size = input.shape
-    _check(isinstance(topk, int) and topk > 0, "topk must > 0")
-    _check(topk <= 4096, "topk must be <= 4096")
-    _check(vocab_size > 0, "vocab_size must be > 0")
-    _check(vocab_size < _MAX_VOCAB_SIZE, "vocab_size must be < 2^23")
-    _check(batch_size <= 0xFFFFFFFF, "batch size exceeds uint32 capacity")
-    _check(begin is None, "`begin` is not supported currently")
-    _check(
-        not (sorted_value and not return_value),
-        "`return_value` must be enabled when `sorted_value` is True",
-    )
-    _check(
-        not (sorted_value and sorted_index),
-        "`sorted_value` and `sorted_index` cannot be used at the same time",
-    )
-    _check(
-        input.dtype in (torch.bfloat16, torch.float32),
-        "input dtype must be bfloat16 or float32",
-    )
-    _check(
-        not (sorted_value and input.dtype == torch.bfloat16),
-        "`sorted_value` is only supported for float32 input",
-    )
+    if not (isinstance(topk, int) and topk > 0):
+        raise RuntimeError("topk must > 0")
+    if topk > 4096:
+        raise RuntimeError("topk must be <= 4096")
+    if vocab_size <= 0:
+        raise RuntimeError("vocab_size must be > 0")
+    if vocab_size >= _MAX_VOCAB_SIZE:
+        raise RuntimeError("vocab_size must be < 2^23")
+    if batch_size > 0xFFFFFFFF:
+        raise RuntimeError("batch size exceeds uint32 capacity")
+    if begin is not None:
+        raise RuntimeError("`begin` is not supported currently")
+    if sorted_value and not return_value:
+        raise RuntimeError("`return_value` must be enabled when `sorted_value` is True")
+    if sorted_value and sorted_index:
+        raise RuntimeError("`sorted_value` and `sorted_index` cannot be used at the same time")
+    in_dtype = input.dtype
+    if in_dtype not in (torch.bfloat16, torch.float32):
+        raise RuntimeError("input dtype must be bfloat16 or float32")
+    if sorted_value and in_dtype == torch.bfloat16:
+        raise RuntimeError("`sorted_value` is only supported for float32 input")
+    if input.stride(-1) != 1:
+        raise RuntimeError("input's last dimension must be contiguous")
+    if input.stride(0) * input.element_size() % _INPUT_ALIGNMENT_BYTES != 0:
+        raise RuntimeError(
+            f"input.stride(0) must be a multiple of {_INPUT_ALIGNMENT_BYTES} bytes"
+        )
 
-    _check_tensor(
-        "input",
-        input,
-        device=input.device,
-        shape=(batch_size, vocab_size),
-        dtype=input.dtype,
-        last_dim_contiguous=True,
-    )
-    _check_tensor(
-        "end",
-        end,
-        device=input.device,
-        shape=(batch_size,),
-        dtype=torch.int32,
-        contiguous=True,
-    )
-    _check_tensor(
-        "output_value",
-        output_value,
-        device=input.device,
-        shape=(batch_size, topk),
-        dtype=input.dtype,
-        last_dim_contiguous=True,
-    )
-    _check(
-        output_index.dtype in (torch.int32, torch.int64),
-        "output_idx dtype must be torch.int32 or torch.int64",
-    )
-    _check_tensor(
-        "output_index",
-        output_index,
-        device=input.device,
-        shape=(batch_size, topk),
-        dtype=output_index.dtype,
-        last_dim_contiguous=True,
-    )
-    _check_tensor(
-        "output_idx_offset",
-        output_idx_offset,
-        device=input.device,
-        shape=(batch_size,),
-        dtype=torch.int32,
-        contiguous=True,
-    )
-    _check(
-        (return_value and output_value is not None)
-        or (not return_value and output_value is None),
-        "output_value presence must match return_value",
-    )
-    _check_row_alignment("input", input, _INPUT_ALIGNMENT_BYTES)
-    _check_row_alignment("output_index", output_index, _OUTPUT_ALIGNMENT_BYTES)
-    if output_value is not None:
-        _check_row_alignment("output_value", output_value, _OUTPUT_ALIGNMENT_BYTES)
+    if end is not None:
+        _check_tensor(
+            "end",
+            end,
+            device=dev,
+            shape=(batch_size,),
+            dtype=torch.int32,
+            contiguous=True,
+        )
+    if return_value:
+        if output_value is None:
+            raise RuntimeError("output_value presence must match return_value")
+        if output_value.device != dev:
+            raise RuntimeError(f"output_value must be on {dev}")
+        if output_value.dim() != 2 or output_value.shape[0] != batch_size or output_value.shape[1] != topk:
+            raise RuntimeError(f"output_value must have shape {(batch_size, topk)}")
+        if output_value.dtype != in_dtype:
+            raise RuntimeError(f"output_value must have dtype {in_dtype}")
+        if output_value.stride(-1) != 1:
+            raise RuntimeError("output_value's last dimension must be contiguous")
+        if output_value.stride(0) * output_value.element_size() % _OUTPUT_ALIGNMENT_BYTES != 0:
+            raise RuntimeError(
+                f"output_value.stride(0) must be a multiple of {_OUTPUT_ALIGNMENT_BYTES} bytes"
+            )
+    elif output_value is not None:
+        raise RuntimeError("output_value presence must match return_value")
+
+    idx_dtype = output_index.dtype
+    if idx_dtype not in (torch.int32, torch.int64):
+        raise RuntimeError("output_idx dtype must be torch.int32 or torch.int64")
+    if output_index.device != dev:
+        raise RuntimeError(f"output_index must be on {dev}")
+    if output_index.dim() != 2 or output_index.shape[0] != batch_size or output_index.shape[1] != topk:
+        raise RuntimeError(f"output_index must have shape {(batch_size, topk)}")
+    if output_index.stride(-1) != 1:
+        raise RuntimeError("output_index's last dimension must be contiguous")
+    if output_index.stride(0) * output_index.element_size() % _OUTPUT_ALIGNMENT_BYTES != 0:
+        raise RuntimeError(
+            f"output_index.stride(0) must be a multiple of {_OUTPUT_ALIGNMENT_BYTES} bytes"
+        )
+
+    if output_idx_offset is not None:
+        _check_tensor(
+            "output_idx_offset",
+            output_idx_offset,
+            device=dev,
+            shape=(batch_size,),
+            dtype=torch.int32,
+            contiguous=True,
+        )
 
     if _can_use_fast_path(
         input,

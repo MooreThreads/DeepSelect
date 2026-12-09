@@ -287,10 +287,21 @@ def _run_native_cpp_adversarial_cases() -> None:
     bf16_compact_random = torch.randn(
         16, 65536, dtype=torch.bfloat16, device="musa"
     )
-    for compact_topk in (1, 513, 4096):
+    for compact_topk in (1, 513, 2048, 3072, 4096):
         _assert_indices_select_topk(
             bf16_compact_random, topk=compact_topk
         )
+    fp32_compact_random = torch.randn(
+        16, 65536, dtype=torch.float32, device="musa"
+    )
+    for compact_topk in (2048, 3072):
+        for index_dtype in (torch.int32, torch.int64):
+            _assert_indices_select_topk(
+                fp32_compact_random,
+                topk=compact_topk,
+                index_dtype=index_dtype,
+            )
+    del bf16_compact_random, fp32_compact_random
 
     fp32_width = 131072
     fp32_pattern = torch.tensor(
@@ -1643,6 +1654,59 @@ def _run_fp32_persist_cases() -> None:
             os.environ["DEEP_SELECT_MUSA_FP32_TWO_STAGE"] = prior
 
 
+def _run_sort_output_fused_cases() -> None:
+    offsets = torch.tensor([3, 7, 11, 13], dtype=torch.int32, device="musa")
+    for dtype in (torch.bfloat16, torch.float32):
+        x = torch.randn(4, 32768, dtype=dtype, device="musa")
+        for topk in (512, 1024):
+            expected = torch.topk(x, topk, dim=1, sorted=True).values
+            for indices_type in (torch.int32, torch.int64):
+                for return_value in (False, True):
+                    vals, idxs = deep_select.topk(
+                        x,
+                        topk,
+                        sorted_index=True,
+                        output_idx_offset=offsets,
+                        indices_type=indices_type,
+                        return_value=return_value,
+                        abort_when_nan_found=False,
+                    )
+                    assert torch.all(idxs[:, 1:] > idxs[:, :-1]).item()
+                    unshifted = idxs.to(torch.int64) - offsets.to(
+                        torch.int64
+                    ).unsqueeze(1)
+                    gathered = torch.gather(x, 1, unshifted)
+                    torch.testing.assert_close(
+                        torch.sort(gathered, dim=1, descending=True).values,
+                        expected,
+                        rtol=0,
+                        atol=0,
+                    )
+                    if return_value:
+                        torch.testing.assert_close(
+                            vals, gathered, rtol=0, atol=0
+                        )
+                    else:
+                        assert vals is None
+        if dtype == torch.bfloat16:
+            out = torch.empty(4, 512, dtype=torch.int32, device="musa")
+            names = kk.bench(
+                lambda: deep_select.topk(
+                    x,
+                    512,
+                    sorted_index=True,
+                    output_idx=out,
+                    output_idx_offset=offsets,
+                    indices_type=torch.int32,
+                    return_value=False,
+                    abort_when_nan_found=False,
+                ),
+                num_tests=2,
+                flush_l2=False,
+            ).get_kernel_names()
+            assert any("sort_output_offset_kernel" in n for n in names), names
+
+
 def main() -> None:
     torch.set_default_device("musa")
     assert deep_select.get_stride_requirement() == (32, 32)
@@ -1652,6 +1716,7 @@ def main() -> None:
     _run_native_topk_tiers()
     _run_native_value_cases()
     _run_native_sort_epilogue_cases()
+    _run_sort_output_fused_cases()
     _run_fp32_two_stage_cases()
     _run_fp32_persist_cases()
     _run_native_sample_survivor_cases()

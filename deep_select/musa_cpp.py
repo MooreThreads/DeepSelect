@@ -57,17 +57,25 @@ def _get_scratch(
     size_fn: Callable[[], int],
     *,
     zero: bool = False,
+    dev_idx: int | None = None,
 ) -> torch.Tensor:
-    with torch.musa.device(device):
+    if dev_idx is None:
+        dev_idx = _device_index(device)
+    if dev_idx == torch.musa.current_device():
         capturing = torch.musa.is_current_stream_capturing()
-        key = (device, torch.musa.current_stream().musa_stream, *key_parts)
-        scratch = None if capturing else cache.get(key)
-        if scratch is None:
-            alloc = torch.zeros if zero else torch.empty
-            scratch = alloc(size_fn(), dtype=torch.int32, device=device)
-            if not capturing:
-                cache[key] = scratch
-        return scratch
+        stream = torch.musa.current_stream(dev_idx).musa_stream
+    else:
+        with torch.musa.device(device):
+            capturing = torch.musa.is_current_stream_capturing()
+            stream = torch.musa.current_stream(dev_idx).musa_stream
+    key = (dev_idx, stream, *key_parts)
+    scratch = None if capturing else cache.get(key)
+    if scratch is None:
+        alloc = torch.zeros if zero else torch.empty
+        scratch = alloc(size_fn(), dtype=torch.int32, device=device)
+        if not capturing:
+            cache[key] = scratch
+    return scratch
 
 
 def _persist_parts(rows: int, width: int) -> int | None:
@@ -178,6 +186,7 @@ def launch_topk_bf16(
     topk = output.shape[1]
     dev_idx = _device_index(input.device)
     cap = _device_capability(dev_idx)
+    module = _module()
     parts = (
         _persist_parts(rows, width)
         if (
@@ -213,10 +222,11 @@ def launch_topk_bf16(
             _persist_scratch_cache,
             input.device,
             (rows, width, parts),
-            lambda: _module().persist_scratch_ints(rows),
+            lambda: module.persist_scratch_ints(rows),
             zero=True,
+            dev_idx=dev_idx,
         )
-        _module().topk_bf16_persist(
+        module.topk_bf16_persist(
             input,
             output,
             scratch,
@@ -226,20 +236,21 @@ def launch_topk_bf16(
             abort_when_nan_found,
         )
         return
-    if end is None and rows <= 8 and input.shape[1] > 131072:
-        parts = 48 if input.shape[1] >= 1048576 else 32
+    if end is None and rows <= 8 and width > 131072:
+        parts = 48 if width >= 1048576 else 32
         scratch = _get_scratch(
             _scratch_cache,
             input.device,
-            (rows, input.shape[1], parts),
+            (rows, width, parts),
             lambda: (
                 2 * rows * parts * 256
                 + 2 * rows * parts
                 + 6 * rows
-                + rows * input.shape[1]
+                + rows * width
             ),
+            dev_idx=dev_idx,
         )
-        _module().topk_bf16_multi(
+        module.topk_bf16_multi(
             input,
             output,
             scratch,
@@ -249,7 +260,7 @@ def launch_topk_bf16(
             abort_when_nan_found,
         )
     else:
-        _module().topk_bf16(
+        module.topk_bf16(
             input,
             output,
             output_value,
@@ -294,6 +305,7 @@ def launch_topk_fp32(
                 input.device,
                 (rows, parts),
                 lambda: module.two_stage_scratch_ints(rows, parts),
+                dev_idx=dev_idx,
             )
             fused_sort = sort_by_value and topk <= 1024
             launch(
@@ -327,6 +339,7 @@ def launch_topk_fp32(
                 (rows,),
                 lambda: module.fp32_persist_scratch_ints(rows),
                 zero=True,
+                dev_idx=dev_idx,
             )
             return bool(
                 fp32_persist_launch(
@@ -352,8 +365,9 @@ def launch_topk_fp32(
             input.device,
             (rows, width, parts),
             lambda: rows * parts * 256 + rows * parts + 7 * rows,
+            dev_idx=dev_idx,
         )
-        _module().topk_fp32_multi(
+        module.topk_fp32_multi(
             input,
             output,
             scratch,
@@ -364,7 +378,7 @@ def launch_topk_fp32(
         )
         return False
     return bool(
-        _module().topk_fp32(
+        module.topk_fp32(
             input,
             output,
             output_value,

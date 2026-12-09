@@ -55,6 +55,23 @@ def get_stride_requirement() -> Tuple[int, int]:
     return _backend.get_alignment_requirement()
 
 
+_OUTPUT_ALIGNMENT_BYTES = get_stride_requirement()[1]
+
+
+def _empty_aligned_tensor(
+    dim0: int, dim1: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Return a tensor with shape (dim0, dim1) and 32-byte aligned row stride."""
+    output_stride_requirement = _OUTPUT_ALIGNMENT_BYTES // dtype.itemsize
+    assert output_stride_requirement > 0
+    dim1_rounded = (
+        (dim1 + output_stride_requirement - 1)
+        // output_stride_requirement
+        * output_stride_requirement
+    )
+    return torch.empty((dim0, dim1_rounded), device=device, dtype=dtype)[:, :dim1]
+
+
 def topk(
     input: torch.Tensor,
     topk: int,
@@ -99,36 +116,32 @@ def topk(
     """
 
     N = input.shape[0]
-
-    def get_empty_and_aligned_tensor(dim0: int, dim1: int, device: torch.device, dtype: torch.dtype):
-        """
-        Return a tensor with shape (dim0, dim1), and stride (X, 1), where X is a multiple of 32B
-        """
-        output_stride_requirement_bytes = get_stride_requirement()[1]
-        output_stride_requirement = output_stride_requirement_bytes // dtype.itemsize
-        assert output_stride_requirement > 0
-        dim1_rounded = (dim1+output_stride_requirement-1) // output_stride_requirement * output_stride_requirement
-        return torch.empty((dim0, dim1_rounded), device=device, dtype=dtype)[:, :dim1]
-    
-    output_val = get_empty_and_aligned_tensor(N, topk, device=input.device, dtype=input.dtype) if return_value else None
+    dev = input.device
+    output_val = (
+        _empty_aligned_tensor(N, topk, dev, input.dtype)
+        if return_value
+        else None
+    )
     if output_idx is None:
-        output_idx = get_empty_and_aligned_tensor(N, topk, device=input.device, dtype=indices_type)
+        output_idx = _empty_aligned_tensor(N, topk, dev, indices_type)
     else:
         assert output_idx.dtype == indices_type
 
     assert begin is None, "`begin` is not supported now"
     assert hint is None, "`hint` is not supported now"
-    backend_args = (
+    _backend.topk(
         input,
         topk,
-        begin, end,
-        sorted, sorted_index,
-        output_val, output_idx,
+        begin,
+        end,
+        sorted,
+        sorted_index,
+        output_val,
+        output_idx,
         output_idx_offset,
         idx_oob_fill_value,
         value_oob_fill_value,
         return_value,
         abort_when_nan_found,
     )
-    _backend.topk(*backend_args)
     return output_val, output_idx

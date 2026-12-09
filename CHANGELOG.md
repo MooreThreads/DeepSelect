@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+- MUSA: add single-launch FP32 persistent TopK kernel (`topk_fp32_persist_kernel`)
+  for small-batch wide rows on S5000 (`mp_31`) with runtime occupancy sizing and
+  fused value sorting up to `k <= 1024`.
+
 ### Fixed
 - MUSA: fix unwritten BF16 compact12 top-k indices when all keys in the cutoff bucket are selected.
 
@@ -10,6 +15,10 @@
   persistent single-row launches when each CTA owns at least 8192 elements,
   and route narrow BF16 rows (`width <= 32768`, `topk <= 512`) to the exact
   single-kernel path.
+- MUSA: extend FP32 fused value sort to `k <= 1024` with bitonic fallback,
+  widen compact12 `topk` bound to `(0, 4096]`, optimize large-batch BF16/FP32
+  sample-survivor and compact12 kernels, streamline Python host dispatch, and
+  remove the unused TME survivor kernel and `mutlass` include dependency.
 
 ## 0.0.2 — 2026-11-25
 

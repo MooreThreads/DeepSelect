@@ -151,6 +151,20 @@ __device__ __forceinline__ void warp_select(
   }
 }
 
+template <int kHistCopies>
+__device__ __forceinline__ void collapse_hist_copies(
+    int* histogram, int tid) {
+  int bin_sum = 0;
+  if (tid < kRadix) {
+#pragma unroll
+    for (int c = 0; c < kHistCopies; ++c)
+      bin_sum += histogram[tid * kHistCopies + c];
+  }
+  __syncthreads();
+  if (tid < kRadix) histogram[tid] = bin_sum;
+  __syncthreads();
+}
+
 template <typename OutIndexT>
 __global__ void topk_bf16_short_kernel(
     const __mt_bfloat16* __restrict__ input, OutIndexT* __restrict__ output,
@@ -446,7 +460,8 @@ __device__ __forceinline__ void compact_bf16_top12(
 
 template <int kThreads, int kCandidateCapacity, typename OutIndexT,
           bool kSampleFallbackOnly = false>
-__global__ __launch_bounds__(kThreads, 1)
+__global__ __launch_bounds__(
+    kThreads, kThreads >= 1024 ? 1 : (kThreads >= 512 ? 2 : 4))
 void topk_bf16_compact12_kernel(
     const __mt_bfloat16* __restrict__ input,
     OutIndexT* __restrict__ output, int64_t width, int64_t input_stride,
@@ -819,7 +834,8 @@ __device__ __forceinline__ void scan_bf16_sample_candidates(
 }
 
 template <int kThreads, typename OutIndexT, int kScanVectors = 1>
-__global__ __launch_bounds__(kThreads, 1)
+__global__ __launch_bounds__(
+    kThreads, kThreads >= 1024 ? 2 : (kThreads >= 512 ? 4 : 4))
 void topk_bf16_sample_survivor_kernel(
     const __mt_bfloat16* __restrict__ input,
     OutIndexT* __restrict__ output, int64_t width, int64_t input_stride,
@@ -828,12 +844,13 @@ void topk_bf16_sample_survivor_kernel(
     int candidate_target, bool use_positive_key_scan) {
   constexpr int kCandidateCapacity = 4096;
   constexpr int kTopK = 512;
+  constexpr int kHistCopies = 4;
 
   __shared__ __mt_bfloat16 candidate_values[kCandidateCapacity];
   __shared__ int candidate_indices[kCandidateCapacity];
   __shared__ __mt_bfloat16 selected_values[kTopK];
   __shared__ int selected_indices[kTopK];
-  __shared__ int histogram[256];
+  __shared__ int histogram[256 * kHistCopies];
   __shared__ int candidate_count;
   __shared__ int output_count;
   __shared__ int sample_threshold_hi;
@@ -854,7 +871,8 @@ void topk_bf16_sample_survivor_kernel(
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
   const int sample_count = static_cast<int>(
       width < sample_elements ? width : sample_elements);
-  for (int bin = tid; bin < 256; bin += kThreads) histogram[bin] = 0;
+  for (int bin = tid; bin < 256 * kHistCopies; bin += kThreads)
+    histogram[bin] = 0;
   if (tid == 0) {
     sample_remain = static_cast<int>(
         (static_cast<int64_t>(candidate_target) * sample_count + width - 1) /
@@ -866,19 +884,66 @@ void topk_bf16_sample_survivor_kernel(
   }
   __syncthreads();
   const int sample_wanted = sample_remain;
-  for (int position = tid; position < sample_count; position += kThreads)
-    atomicAdd(&histogram[ordered_key(row[position]) >> 8], 1);
+  const int copy = tid & (kHistCopies - 1);
+  const int aligned_sample = sample_count & ~7;
+  const bool row_is_aligned =
+      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
+  if (row_is_aligned) {
+    for (int position = tid * 8; position < aligned_sample;
+         position += kThreads * 8) {
+      const Bf16x8 v = load_bf16x8(row + position);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const unsigned bin = ordered_key(v.values[j]) >> 8;
+        atomicAdd(&histogram[bin * kHistCopies + copy], 1);
+      }
+    }
+    for (int position = aligned_sample + tid; position < sample_count;
+         position += kThreads) {
+      const unsigned bin = ordered_key(row[position]) >> 8;
+      atomicAdd(&histogram[bin * kHistCopies + copy], 1);
+    }
+  } else {
+    for (int position = tid; position < sample_count; position += kThreads) {
+      const unsigned bin = ordered_key(row[position]) >> 8;
+      atomicAdd(&histogram[bin * kHistCopies + copy], 1);
+    }
+  }
   __syncthreads();
+  collapse_hist_copies<kHistCopies>(histogram, tid);
   warp_select(
       histogram, sample_wanted, &sample_threshold_hi, &sample_remain);
   __syncthreads();
+  for (int bin = tid; bin < 256 * kHistCopies; bin += kThreads)
+    histogram[bin] = 0;
+  __syncthreads();
   const uint16_t sample_hi = static_cast<uint16_t>(sample_threshold_hi);
-  for (int position = tid; position < sample_count; position += kThreads) {
-    const uint16_t key = ordered_key(row[position]);
-    if ((key >> 8) == sample_hi)
-      atomicAdd(&histogram[key & 0xFFu], 1);
+  if (row_is_aligned) {
+    for (int position = tid * 8; position < aligned_sample;
+         position += kThreads * 8) {
+      const Bf16x8 v = load_bf16x8(row + position);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint16_t key = ordered_key(v.values[j]);
+        if ((key >> 8) == sample_hi)
+          atomicAdd(&histogram[(key & 0xFFu) * kHistCopies + copy], 1);
+      }
+    }
+    for (int position = aligned_sample + tid; position < sample_count;
+         position += kThreads) {
+      const uint16_t key = ordered_key(row[position]);
+      if ((key >> 8) == sample_hi)
+        atomicAdd(&histogram[(key & 0xFFu) * kHistCopies + copy], 1);
+    }
+  } else {
+    for (int position = tid; position < sample_count; position += kThreads) {
+      const uint16_t key = ordered_key(row[position]);
+      if ((key >> 8) == sample_hi)
+        atomicAdd(&histogram[(key & 0xFFu) * kHistCopies + copy], 1);
+    }
   }
   __syncthreads();
+  collapse_hist_copies<kHistCopies>(histogram, tid);
   warp_select(
       histogram, sample_remain, &sample_threshold_lo, &sample_remain);
   __syncthreads();
@@ -1246,12 +1311,12 @@ void launch_topk_bf16_typed(
       topk_bf16_sample_survivor_kernel<1024, OutIndexT, 2>
           <<<rows, 1024, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride,
-              values, value_stride, return_value, 16384, 1536, true);
+              values, value_stride, return_value, 8192, 1536, true);
     else
       topk_bf16_sample_survivor_kernel<512, OutIndexT, 2>
           <<<rows, 512, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride,
-              values, value_stride, return_value, 16384, 1536, true);
+              values, value_stride, return_value, 8192, 1536, true);
     topk_bf16_compact12_kernel<256, 1024, OutIndexT, true>
         <<<rows, 256, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
@@ -1579,45 +1644,102 @@ __device__ __forceinline__ bool fp32_sample_prefix_matches(
   }
 }
 
-template <int kByte, bool kCheckNan, typename ElemT = float>
+constexpr int kFp32SampleHistCopies = 4;
+
+template <int kByte, bool kCheckNan, typename ElemT = float, int kHistCopies = 1>
 __device__ __forceinline__ void fp32_sample_radix_pass(
     const ElemT* values, int count, int* histogram, int* thresholds,
     int* remain, int* nan_count, int first_wanted) {
   const int tid = static_cast<int>(threadIdx.x);
   const int threads = static_cast<int>(blockDim.x);
-  if constexpr (kByte == 3) {
+  if constexpr (kHistCopies > 1) {
+    for (int bin = tid; bin < 256 * kHistCopies; bin += threads)
+      histogram[bin] = 0;
+    __syncthreads();
+  } else if constexpr (kByte == 3) {
     for (int bin = tid; bin < 256; bin += threads) histogram[bin] = 0;
     __syncthreads();
   }
-  for (int position = tid; position < count; position += threads) {
-    uint32_t key;
-    if constexpr (std::is_same_v<ElemT, uint32_t>) {
-      key = values[position];
+  const int copy = (kHistCopies > 1) ? (tid & (kHistCopies - 1)) : 0;
+  if constexpr (std::is_same_v<ElemT, float>) {
+    const int aligned_count = count & ~3;
+    if ((reinterpret_cast<uintptr_t>(values) & uintptr_t{15}) == 0) {
+      for (int position = tid * 4; position < aligned_count;
+           position += threads * 4) {
+        const Floatx4 v = load_floatx4(values + position);
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+          const uint32_t bits = raw_bits(v.values[item]);
+          if constexpr (kCheckNan && kByte == 3) {
+            if ((bits & 0x7FFFFFFFu) > 0x7F800000u) atomicAdd(nan_count, 1);
+          }
+          const uint32_t key = ordered_key_from_bits(bits);
+          if (fp32_sample_prefix_matches<kByte>(key, thresholds)) {
+            const uint32_t b = (key >> (8 * kByte)) & 0xFFu;
+            atomicAdd(&histogram[b * kHistCopies + copy], 1);
+          }
+        }
+      }
+      for (int position = aligned_count + tid; position < count;
+           position += threads) {
+        const uint32_t bits = raw_bits(values[position]);
+        if constexpr (kCheckNan && kByte == 3) {
+          if ((bits & 0x7FFFFFFFu) > 0x7F800000u) atomicAdd(nan_count, 1);
+        }
+        const uint32_t key = ordered_key_from_bits(bits);
+        if (fp32_sample_prefix_matches<kByte>(key, thresholds)) {
+          const uint32_t b = (key >> (8 * kByte)) & 0xFFu;
+          atomicAdd(&histogram[b * kHistCopies + copy], 1);
+        }
+      }
+    } else {
+      for (int position = tid; position < count; position += threads) {
+        const uint32_t bits = raw_bits(values[position]);
+        if constexpr (kCheckNan && kByte == 3) {
+          if ((bits & 0x7FFFFFFFu) > 0x7F800000u) atomicAdd(nan_count, 1);
+        }
+        const uint32_t key = ordered_key_from_bits(bits);
+        if (fp32_sample_prefix_matches<kByte>(key, thresholds)) {
+          const uint32_t b = (key >> (8 * kByte)) & 0xFFu;
+          atomicAdd(&histogram[b * kHistCopies + copy], 1);
+        }
+      }
+    }
+  } else {
+    for (int position = tid; position < count; position += threads) {
+      const uint32_t key = values[position];
       if constexpr (kCheckNan && kByte == 3) {
         if (is_nan_ordered_key(key)) atomicAdd(nan_count, 1);
       }
-    } else {
-      const float value = values[position];
-      if constexpr (kCheckNan && kByte == 3) {
-        if (is_nan_key(raw_bits(value))) atomicAdd(nan_count, 1);
+      if (fp32_sample_prefix_matches<kByte>(key, thresholds)) {
+        const uint32_t b = (key >> (8 * kByte)) & 0xFFu;
+        atomicAdd(&histogram[b * kHistCopies + copy], 1);
       }
-      key = ordered_key(value);
     }
-    if (fp32_sample_prefix_matches<kByte>(key, thresholds))
-      atomicAdd(&histogram[(key >> (8 * kByte)) & 0xFFu], 1);
   }
   __syncthreads();
+  if constexpr (kHistCopies > 1) {
+    collapse_hist_copies<kHistCopies>(histogram, tid);
+  }
   const int wanted = kByte == 3 ? first_wanted : *remain;
   warp_select(histogram, wanted, thresholds + kByte, remain);
   __syncthreads();
 }
 
+template <bool kPositivePivot>
 __device__ __forceinline__ void collect_fp32_sample_candidate(
     float value, int index, uint32_t sample_pivot, float* candidate_values,
     int* candidate_indices, int* candidate_count, int candidate_capacity,
     int* nan_count) {
-  if (is_nan_key(raw_bits(value))) atomicAdd(nan_count, 1);
-  if (ordered_key(value) >= sample_pivot) {
+  const uint32_t bits = raw_bits(value);
+  if ((bits & 0x7FFFFFFFu) > 0x7F800000u) atomicAdd(nan_count, 1);
+  bool selected;
+  if constexpr (kPositivePivot) {
+    selected = (bits & 0x80000000u) == 0 && bits >= sample_pivot;
+  } else {
+    selected = ordered_key_from_bits(bits) >= sample_pivot;
+  }
+  if (selected) {
     const int position = atomicAdd(candidate_count, 1);
     if (position < candidate_capacity) {
       candidate_values[position] = value;
@@ -1626,14 +1748,63 @@ __device__ __forceinline__ void collect_fp32_sample_candidate(
   }
 }
 
-template <int kThreads, typename OutIndexT>
-__global__ __launch_bounds__(kThreads, 1)
+template <bool kPositivePivot, int kThreads, int kScanVectors = 2>
+__device__ __forceinline__ void scan_fp32_sample_candidates(
+    const float* __restrict__ row, int64_t width, uint32_t sample_pivot,
+    float* __restrict__ candidate_values, int* __restrict__ candidate_indices,
+    int* candidate_count, int candidate_capacity, int* nan_count) {
+  const int tid = static_cast<int>(threadIdx.x);
+  constexpr int kVectorElements = 4;
+  constexpr int64_t kIterationElements =
+      static_cast<int64_t>(kThreads) * kVectorElements * kScanVectors;
+  const int64_t aligned_width = width / kIterationElements * kIterationElements;
+  const bool row_is_aligned =
+      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
+  if (row_is_aligned) {
+    for (int64_t tile_base = 0; tile_base < aligned_width;
+         tile_base += kIterationElements) {
+      const int64_t index =
+          tile_base + static_cast<int64_t>(tid) * kVectorElements;
+      Floatx4 vectors[kScanVectors];
+#pragma unroll
+      for (int vector = 0; vector < kScanVectors; ++vector)
+        vectors[vector] = load_floatx4(
+            row + index + static_cast<int64_t>(vector) * kThreads *
+                              kVectorElements);
+#pragma unroll
+      for (int item = 0; item < 4; ++item)
+#pragma unroll
+        for (int vector = 0; vector < kScanVectors; ++vector) {
+          const int64_t vector_index =
+              index + static_cast<int64_t>(vector) * kThreads *
+                          kVectorElements;
+          collect_fp32_sample_candidate<kPositivePivot>(
+              vectors[vector].values[item],
+              static_cast<int>(vector_index) + item, sample_pivot,
+              candidate_values, candidate_indices, candidate_count,
+              candidate_capacity, nan_count);
+        }
+    }
+    for (int64_t index = aligned_width + tid; index < width; index += kThreads)
+      collect_fp32_sample_candidate<kPositivePivot>(
+          row[index], static_cast<int>(index), sample_pivot, candidate_values,
+          candidate_indices, candidate_count, candidate_capacity, nan_count);
+  } else {
+    for (int64_t index = tid; index < width; index += kThreads)
+      collect_fp32_sample_candidate<kPositivePivot>(
+          row[index], static_cast<int>(index), sample_pivot, candidate_values,
+          candidate_indices, candidate_count, candidate_capacity, nan_count);
+  }
+}
+
+template <int kThreads, typename OutIndexT, bool kSortByValue>
+__global__ __launch_bounds__(
+    kThreads, kThreads >= 1024 ? 2 : (kThreads >= 512 ? 4 : 4))
 void topk_fp32_sample_survivor_kernel(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
-    float* __restrict__ values, int64_t value_stride, bool return_value,
-    bool sort_by_value) {
-  constexpr int kSampleElements = 16384;
+    float* __restrict__ values, int64_t value_stride, bool return_value) {
+  constexpr int kSampleElements = 8192;
   constexpr int kCandidateCapacity = 3072;
   constexpr int kCandidateTarget = 1536;
 
@@ -1641,7 +1812,7 @@ void topk_fp32_sample_survivor_kernel(
     struct Selection {
       float values[kCandidateCapacity];
       int indices[kCandidateCapacity];
-      int histogram[256];
+      int histogram[256 * kFp32SampleHistCopies];
     } selection;
     int sort_scratch[4096];
   };
@@ -1674,70 +1845,26 @@ void topk_fp32_sample_survivor_kernel(
   }
   __syncthreads();
   const int sample_wanted = remain;
-  fp32_sample_radix_pass<3, true>(
+  fp32_sample_radix_pass<3, true, float, kFp32SampleHistCopies>(
       row, sample_count, histogram, thresholds, &remain, &nan_count,
       sample_wanted);
-  fp32_sample_radix_pass<2, false>(
-      row, sample_count, histogram, thresholds, &remain, &nan_count,
-      sample_wanted);
-  fp32_sample_radix_pass<1, false>(
-      row, sample_count, histogram, thresholds, &remain, &nan_count,
-      sample_wanted);
-  fp32_sample_radix_pass<0, false>(
+  fp32_sample_radix_pass<2, false, float, kFp32SampleHistCopies>(
       row, sample_count, histogram, thresholds, &remain, &nan_count,
       sample_wanted);
   const uint32_t sample_pivot =
       (static_cast<uint32_t>(thresholds[3]) << 24) |
-      (static_cast<uint32_t>(thresholds[2]) << 16) |
-      (static_cast<uint32_t>(thresholds[1]) << 8) |
-      static_cast<uint32_t>(thresholds[0]);
+      (static_cast<uint32_t>(thresholds[2]) << 16);
 
   if (tid == 0) candidate_count = 0;
   __syncthreads();
-  const int64_t wide_width = width & ~int64_t{15};
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    for (int64_t index = static_cast<int64_t>(tid) * 16;
-         index < wide_width;
-         index += static_cast<int64_t>(kThreads) * 16) {
-      const Floatx4 v0 = load_floatx4(row + index);
-      const Floatx4 v1 = load_floatx4(row + index + 4);
-      const Floatx4 v2 = load_floatx4(row + index + 8);
-      const Floatx4 v3 = load_floatx4(row + index + 12);
-#pragma unroll
-      for (int item = 0; item < 4; ++item) {
-        collect_fp32_sample_candidate(
-            v0.values[item], static_cast<int>(index) + item, sample_pivot,
-            candidate_values, candidate_indices, &candidate_count,
-            kCandidateCapacity, &nan_count);
-        collect_fp32_sample_candidate(
-            v1.values[item], static_cast<int>(index) + 4 + item, sample_pivot,
-            candidate_values, candidate_indices, &candidate_count,
-            kCandidateCapacity, &nan_count);
-        collect_fp32_sample_candidate(
-            v2.values[item], static_cast<int>(index) + 8 + item, sample_pivot,
-            candidate_values, candidate_indices, &candidate_count,
-            kCandidateCapacity, &nan_count);
-        collect_fp32_sample_candidate(
-            v3.values[item], static_cast<int>(index) + 12 + item, sample_pivot,
-            candidate_values, candidate_indices, &candidate_count,
-            kCandidateCapacity, &nan_count);
-      }
-    }
-    for (int64_t index = wide_width + tid; index < width;
-         index += kThreads)
-      collect_fp32_sample_candidate(
-          row[index], static_cast<int>(index), sample_pivot, candidate_values,
-          candidate_indices, &candidate_count, kCandidateCapacity,
-          &nan_count);
-  } else {
-    for (int64_t index = tid; index < width; index += kThreads)
-      collect_fp32_sample_candidate(
-          row[index], static_cast<int>(index), sample_pivot, candidate_values,
-          candidate_indices, &candidate_count, kCandidateCapacity,
-          &nan_count);
-  }
+  if ((sample_pivot & 0x80000000u) != 0)
+    scan_fp32_sample_candidates<true, kThreads, 2>(
+        row, width, sample_pivot & 0x7FFFFFFFu, candidate_values,
+        candidate_indices, &candidate_count, kCandidateCapacity, &nan_count);
+  else
+    scan_fp32_sample_candidates<false, kThreads, 2>(
+        row, width, sample_pivot, candidate_values, candidate_indices,
+        &candidate_count, kCandidateCapacity, &nan_count);
   __syncthreads();
 
   if (candidate_count < 512 || candidate_count > kCandidateCapacity) {
@@ -1748,16 +1875,16 @@ void topk_fp32_sample_survivor_kernel(
 
   if (tid == 0) remain = 512;
   __syncthreads();
-  fp32_sample_radix_pass<3, false>(
+  fp32_sample_radix_pass<3, false, float, kFp32SampleHistCopies>(
       candidate_values, candidate_count, histogram, thresholds, &remain,
       &nan_count, 512);
-  fp32_sample_radix_pass<2, false>(
+  fp32_sample_radix_pass<2, false, float, kFp32SampleHistCopies>(
       candidate_values, candidate_count, histogram, thresholds, &remain,
       &nan_count, 512);
-  fp32_sample_radix_pass<1, false>(
+  fp32_sample_radix_pass<1, false, float, kFp32SampleHistCopies>(
       candidate_values, candidate_count, histogram, thresholds, &remain,
       &nan_count, 512);
-  fp32_sample_radix_pass<0, false>(
+  fp32_sample_radix_pass<0, false, float, kFp32SampleHistCopies>(
       candidate_values, candidate_count, histogram, thresholds, &remain,
       &nan_count, 512);
   const uint32_t pivot_key =
@@ -1788,18 +1915,20 @@ void topk_fp32_sample_survivor_kernel(
   __syncthreads();
   if (tid == 0 && nan_count > 0)
     indices[0] = static_cast<OutIndexT>(kNanSentinel);
-  __syncthreads();
-  if (sort_by_value &&
-      indices[0] != static_cast<OutIndexT>(kNanSentinel))
-    sort_selected_row_by_value_impl<OutIndexT, true>(
-        indices, row_values, 512, 512, sample_storage.sort_scratch);
+  if constexpr (kSortByValue) {
+    __syncthreads();
+    if (indices[0] != static_cast<OutIndexT>(kNanSentinel))
+      sort_selected_row_by_value_impl<OutIndexT, true>(
+          indices, row_values, 512, 512, sample_storage.sort_scratch);
+  }
 }
 
 template <int kThreads, int kCandidateCapacity, typename OutIndexT,
           bool kParallelValuePrefix = false,
           bool kSampleFallbackOnly = false,
           bool kSortByValue = false>
-__global__ __launch_bounds__(kThreads, 1)
+__global__ __launch_bounds__(
+    kThreads, kThreads >= 1024 ? 1 : (kThreads >= 512 ? 2 : 4))
 void topk_fp32_compact12_kernel(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
@@ -1872,7 +2001,6 @@ void topk_fp32_compact12_kernel(
   }
   __syncthreads();
 
-  const int64_t aligned_width = row_width & ~int64_t{3};
   const int64_t wide_width = row_width & ~int64_t{15};
   const bool row_is_aligned =
       (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
@@ -2106,13 +2234,19 @@ bool launch_topk_fp32_typed(
     float value_fill, int topk, bool return_value, bool sort_by_value,
     musaStream_t stream) {
   const bool use_sample_survivor =
-      rows >= 4096 && width >= 129280 && topk == 512 && end_ptr == nullptr &&
+      rows >= 512 && width >= 129280 && topk == 512 && end_ptr == nullptr &&
       input_stride == width;
   if (use_sample_survivor) {
-    topk_fp32_sample_survivor_kernel<256, OutIndexT>
-        <<<rows, 256, 0, stream>>>(
-            input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, return_value, sort_by_value);
+    if (sort_by_value)
+      topk_fp32_sample_survivor_kernel<512, OutIndexT, true>
+          <<<rows, 512, 0, stream>>>(
+              input_ptr, output_ptr, width, input_stride, output_stride, values,
+              value_stride, return_value);
+    else
+      topk_fp32_sample_survivor_kernel<512, OutIndexT, false>
+          <<<rows, 512, 0, stream>>>(
+              input_ptr, output_ptr, width, input_stride, output_stride, values,
+              value_stride, return_value);
     launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, true>(
         input_ptr, output_ptr, rows, width, input_stride, output_stride,
         values, value_stride, end_ptr, idx_fill, value_fill, topk,
@@ -5563,12 +5697,39 @@ pybind11::dict fp32_kernel_attrs() {
       &u, reinterpret_cast<const void*>(
               &topk_fp32_compact12_kernel<1024, 4096, int64_t, true, false,
                                           false>));
+  musaFuncAttributes c512{};
+  (void)musaFuncGetAttributes(
+      &c512, reinterpret_cast<const void*>(
+                 &topk_fp32_compact12_kernel<512, 4096, int32_t, true, false,
+                                              true>));
+  musaFuncAttributes c256{};
+  (void)musaFuncGetAttributes(
+      &c256, reinterpret_cast<const void*>(
+                 &topk_fp32_compact12_kernel<256, 1024, int32_t, true, false,
+                                              true>));
+  musaFuncAttributes s512{};
+  (void)musaFuncGetAttributes(
+      &s512, reinterpret_cast<const void*>(
+                 &topk_fp32_sample_survivor_kernel<512, int32_t, true>));
+  musaFuncAttributes s512u{};
+  (void)musaFuncGetAttributes(
+      &s512u, reinterpret_cast<const void*>(
+                  &topk_fp32_sample_survivor_kernel<512, int32_t, false>));
   pybind11::dict d;
   d["numRegs"] = a.numRegs;
   d["localBytes"] = static_cast<int64_t>(a.localSizeBytes);
   d["sharedBytes"] = static_cast<int64_t>(a.sharedSizeBytes);
   d["unsortedNumRegs"] = u.numRegs;
   d["unsortedLocalBytes"] = static_cast<int64_t>(u.localSizeBytes);
+  d["compact512_numRegs"] = c512.numRegs;
+  d["compact512_localBytes"] = static_cast<int64_t>(c512.localSizeBytes);
+  d["compact256_numRegs"] = c256.numRegs;
+  d["compact256_localBytes"] = static_cast<int64_t>(c256.localSizeBytes);
+  d["sample512_numRegs"] = s512.numRegs;
+  d["sample512_localBytes"] = static_cast<int64_t>(s512.localSizeBytes);
+  d["sample512_sharedBytes"] = static_cast<int64_t>(s512.sharedSizeBytes);
+  d["sample512u_numRegs"] = s512u.numRegs;
+  d["sample512u_localBytes"] = static_cast<int64_t>(s512u.localSizeBytes);
   return d;
 }
 
