@@ -70,6 +70,14 @@ def _run_semantic_matrix() -> None:
                         return_value=False,
                     ),
                     _case(
+                        1,
+                        16384,
+                        512,
+                        dtype,
+                        index_dtype,
+                        return_value=False,
+                    ),
+                    _case(
                         3,
                         1602,
                         513,
@@ -174,7 +182,7 @@ def _run_nan_cases() -> None:
 
     # Exercise the persistent BF16 path with a signaling NaN.  NaN detection
     # must cover every non-zero mantissa payload, not only quiet-NaN ranges.
-    raw = torch.zeros((1, 16384), dtype=torch.int16)
+    raw = torch.zeros((1, 131072), dtype=torch.int16)
     raw[:, 17] = 32641  # 0x7f81: BF16 signaling NaN
     persistent_input = raw.view(torch.bfloat16).to("musa")
     _, persistent_indices = deep_select.topk(

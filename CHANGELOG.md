@@ -5,6 +5,12 @@
 ### Fixed
 - MUSA: fix unwritten BF16 compact12 top-k indices when all keys in the cutoff bucket are selected.
 
+### Changed
+- MUSA: tune BF16 TopK dispatch on S5000 (`mp_31`): use 1024-thread
+  persistent single-row launches when each CTA owns at least 8192 elements,
+  and route narrow BF16 rows (`width <= 32768`, `topk <= 512`) to the exact
+  single-kernel path.
+
 ## 0.0.2 — 2026-11-25
 
 ### Added
