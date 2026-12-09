@@ -1538,11 +1538,11 @@ void topk_fp32_kernel(const float* __restrict__ input,
 }
 
 constexpr int kValueSortFastMax = 1024;
-constexpr int kFusedSortMax = 512;
+constexpr int kFusedSortMax = 1024;
 constexpr int kValueSortBuckets = 256;
 constexpr int kValueSortMaxBucket = 32;
 constexpr int kValueSortScratchInts =
-    3 * kValueSortFastMax + 3 * kValueSortBuckets + 3;
+    3 * kValueSortFastMax + 3 * kValueSortBuckets + 4;
 template <typename OutIndexT>
 __device__ __forceinline__ void sort_selected_row_by_value(
     OutIndexT* __restrict__ indices, float* __restrict__ row_values,
@@ -1792,16 +1792,17 @@ void topk_fp32_sample_survivor_kernel(
 
 template <int kThreads, int kCandidateCapacity, typename OutIndexT,
           bool kParallelValuePrefix = false,
-          bool kSampleFallbackOnly = false>
+          bool kSampleFallbackOnly = false,
+          bool kSortByValue = false>
 __global__ __launch_bounds__(kThreads, 1)
 void topk_fp32_compact12_kernel(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
-    int topk, bool return_value, bool sort_by_value) {
-  static_assert(!kParallelValuePrefix || kThreads == kValueSortBuckets,
-                "parallel value prefix requires one thread per bucket");
+    int topk, bool return_value) {
+  static_assert(!kParallelValuePrefix || kThreads >= kValueSortBuckets,
+                "parallel value prefix requires at least one thread per bucket");
   constexpr int kRadix12 = 4096;
   __shared__ int histogram[kRadix12];
   __shared__ int candidate_indices[kCandidateCapacity];
@@ -1840,7 +1841,7 @@ void topk_fp32_compact12_kernel(
         if (return_value) row_values[position] = value_fill;
       }
     }
-    if (sort_by_value) {
+    if constexpr (kSortByValue) {
       __syncthreads();
       const int valid = static_cast<int>(row_width < topk ? row_width : topk);
       if (valid > 1 && indices[0] != static_cast<OutIndexT>(kNanSentinel)) {
@@ -1993,83 +1994,70 @@ void topk_fp32_compact12_kernel(
     __syncthreads();
     if (tid == 0 && nan_count > 0)
       indices[0] = static_cast<OutIndexT>(kNanSentinel);
-    if (sort_by_value) {
-      __syncthreads();
-      const int valid = static_cast<int>(row_width < topk ? row_width : topk);
-      if (valid > 1 && indices[0] != static_cast<OutIndexT>(kNanSentinel)) {
-        if constexpr (kParallelValuePrefix)
-          sort_selected_row_by_value_impl<OutIndexT, true>(
-              indices, row_values, valid, topk, histogram);
-        else
-          sort_selected_row_by_value<OutIndexT>(
-              indices, row_values, valid, topk, histogram);
+  } else {
+    const uint32_t pivot20 =
+        (static_cast<uint32_t>(threshold12) << 8) |
+        static_cast<uint32_t>(threshold20);
+    for (int64_t index = tid; index < row_width; index += kThreads) {
+      const float value = row[index];
+      const uint32_t key = ordered_key(value);
+      const uint32_t prefix20 = key >> 12;
+      if (prefix20 > pivot20 &&
+          (key >> 20) == static_cast<uint32_t>(threshold12)) {
+        const int position = atomicAdd(&output_count, 1);
+        if (position < topk)
+          store_topk_result(indices, row_values, return_value, position, index,
+                            value);
+      } else if (prefix20 == pivot20) {
+        atomicAdd(&histogram[(key >> 4) & 0xFFu], 1);
       }
     }
-    return;
-  }
+    __syncthreads();
+    warp_select(histogram, remain, &threshold28, &remain);
+    __syncthreads();
 
-  const uint32_t pivot20 =
-      (static_cast<uint32_t>(threshold12) << 8) |
-      static_cast<uint32_t>(threshold20);
-  for (int64_t index = tid; index < row_width; index += kThreads) {
-    const float value = row[index];
-    const uint32_t key = ordered_key(value);
-    const uint32_t prefix20 = key >> 12;
-    if (prefix20 > pivot20 &&
-        (key >> 20) == static_cast<uint32_t>(threshold12)) {
-      const int position = atomicAdd(&output_count, 1);
-      if (position < topk)
-        store_topk_result(indices, row_values, return_value, position, index,
-                          value);
-    } else if (prefix20 == pivot20) {
-      atomicAdd(&histogram[(key >> 4) & 0xFFu], 1);
+    for (int64_t index = tid; index < row_width; index += kThreads) {
+      const float value = row[index];
+      const uint32_t key = ordered_key(value);
+      if ((key >> 12) != pivot20) continue;
+      const uint32_t byte28 = (key >> 4) & 0xFFu;
+      if (byte28 > static_cast<uint32_t>(threshold28)) {
+        const int position = atomicAdd(&output_count, 1);
+        if (position < topk)
+          store_topk_result(indices, row_values, return_value, position, index,
+                            value);
+      } else if (byte28 == static_cast<uint32_t>(threshold28)) {
+        atomicAdd(&histogram[key & 0xFu], 1);
+      }
     }
-  }
-  __syncthreads();
-  warp_select(histogram, remain, &threshold28, &remain);
-  __syncthreads();
+    __syncthreads();
+    warp_select(histogram, remain, &threshold32, &remain);
+    __syncthreads();
 
-  for (int64_t index = tid; index < row_width; index += kThreads) {
-    const float value = row[index];
-    const uint32_t key = ordered_key(value);
-    if ((key >> 12) != pivot20) continue;
-    const uint32_t byte28 = (key >> 4) & 0xFFu;
-    if (byte28 > static_cast<uint32_t>(threshold28)) {
-      const int position = atomicAdd(&output_count, 1);
-      if (position < topk)
-        store_topk_result(indices, row_values, return_value, position, index,
-                          value);
-    } else if (byte28 == static_cast<uint32_t>(threshold28)) {
-      atomicAdd(&histogram[key & 0xFu], 1);
+    const uint32_t pivot28 =
+        (pivot20 << 8) | static_cast<uint32_t>(threshold28);
+    for (int64_t index = tid; index < row_width; index += kThreads) {
+      const float value = row[index];
+      const uint32_t key = ordered_key(value);
+      if ((key >> 4) != pivot28) continue;
+      const uint32_t low4 = key & 0xFu;
+      if (low4 > static_cast<uint32_t>(threshold32)) {
+        const int position = atomicAdd(&output_count, 1);
+        if (position < topk)
+          store_topk_result(indices, row_values, return_value, position, index,
+                            value);
+      } else if (low4 == static_cast<uint32_t>(threshold32)) {
+        const int previous = atomicAdd(&remain, -1);
+        if (previous > 0)
+          store_topk_result(indices, row_values, return_value, topk - previous,
+                            index, value);
+      }
     }
+    __syncthreads();
+    if (tid == 0 && nan_count > 0)
+      indices[0] = static_cast<OutIndexT>(kNanSentinel);
   }
-  __syncthreads();
-  warp_select(histogram, remain, &threshold32, &remain);
-  __syncthreads();
-
-  const uint32_t pivot28 =
-      (pivot20 << 8) | static_cast<uint32_t>(threshold28);
-  for (int64_t index = tid; index < row_width; index += kThreads) {
-    const float value = row[index];
-    const uint32_t key = ordered_key(value);
-    if ((key >> 4) != pivot28) continue;
-    const uint32_t low4 = key & 0xFu;
-    if (low4 > static_cast<uint32_t>(threshold32)) {
-      const int position = atomicAdd(&output_count, 1);
-      if (position < topk)
-        store_topk_result(indices, row_values, return_value, position, index,
-                          value);
-    } else if (low4 == static_cast<uint32_t>(threshold32)) {
-      const int previous = atomicAdd(&remain, -1);
-      if (previous > 0)
-        store_topk_result(indices, row_values, return_value, topk - previous,
-                          index, value);
-    }
-  }
-  __syncthreads();
-  if (tid == 0 && nan_count > 0)
-    indices[0] = static_cast<OutIndexT>(kNanSentinel);
-  if (sort_by_value) {
+  if constexpr (kSortByValue) {
     __syncthreads();
     const int valid = static_cast<int>(row_width < topk ? row_width : topk);
     if (valid > 1 && indices[0] != static_cast<OutIndexT>(kNanSentinel)) {
@@ -2081,6 +2069,28 @@ void topk_fp32_compact12_kernel(
             indices, row_values, valid, topk, histogram);
     }
   }
+}
+
+template <int kThreads, int kCandidateCapacity, typename OutIndexT,
+          bool kParallelValuePrefix, bool kSampleFallbackOnly>
+void launch_topk_fp32_compact12_typed(
+    const float* input_ptr, OutIndexT* output_ptr, int rows, int64_t width,
+    int64_t input_stride, int64_t output_stride, float* values,
+    int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
+    float value_fill, int topk, bool return_value, bool sort_by_value,
+    musaStream_t stream) {
+  if (sort_by_value)
+    topk_fp32_compact12_kernel<kThreads, kCandidateCapacity, OutIndexT,
+                               kParallelValuePrefix, kSampleFallbackOnly, true>
+        <<<rows, kThreads, 0, stream>>>(
+            input_ptr, output_ptr, width, input_stride, output_stride, values,
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+  else
+    topk_fp32_compact12_kernel<kThreads, kCandidateCapacity, OutIndexT,
+                               kParallelValuePrefix, kSampleFallbackOnly, false>
+        <<<rows, kThreads, 0, stream>>>(
+            input_ptr, output_ptr, width, input_stride, output_stride, values,
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
 }
 
 template <typename OutIndexT>
@@ -2098,11 +2108,10 @@ bool launch_topk_fp32_typed(
         <<<rows, 256, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
             value_stride, return_value, sort_by_value);
-    topk_fp32_compact12_kernel<256, 1024, OutIndexT, true, true>
-        <<<rows, 256, 0, stream>>>(
-            input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
-            sort_by_value);
+    launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, true>(
+        input_ptr, output_ptr, rows, width, input_stride, output_stride,
+        values, value_stride, end_ptr, idx_fill, value_fill, topk,
+        return_value, sort_by_value, stream);
     return sort_by_value;
   }
   const int threads = select_threads(rows, width);
@@ -2113,30 +2122,20 @@ bool launch_topk_fp32_typed(
   if (use_compact12) {
     if (rows <= 1024) {
       if (threads == 1024)
-        topk_fp32_compact12_kernel<1024, 4096, OutIndexT>
-            <<<rows, 1024, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value, fuse_sort);
+        launch_topk_fp32_compact12_typed<1024, 4096, OutIndexT, true, false>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream);
       else
-        topk_fp32_compact12_kernel<512, 4096, OutIndexT>
-            <<<rows, 512, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value, fuse_sort);
+        launch_topk_fp32_compact12_typed<512, 4096, OutIndexT, true, false>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream);
     } else {
-      if (rows >= 4096)
-        topk_fp32_compact12_kernel<256, 1024, OutIndexT, true>
-            <<<rows, 256, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value, fuse_sort);
-      else
-        topk_fp32_compact12_kernel<256, 1024, OutIndexT>
-            <<<rows, 256, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value, fuse_sort);
+      launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, false>(
+          input_ptr, output_ptr, rows, width, input_stride, output_stride,
+          values, value_stride, end_ptr, idx_fill, value_fill, topk,
+          return_value, fuse_sort, stream);
     }
     return fuse_sort;
   }
@@ -2466,11 +2465,10 @@ void launch_two_stage_partitions(
           input.data_ptr<float>(), input.size(1), input.stride(0), indices,
           output.stride(0), values, value_stride, topk, sort_by_value,
           workspace, parts);
-  topk_fp32_compact12_kernel<1024, 4096, OutIndexT, false, true>
-      <<<rows, 1024, 0, stream>>>(
-          input.data_ptr<float>(), indices, input.size(1), input.stride(0),
-          output.stride(0), values, value_stride, nullptr, OutIndexT{0}, 0.0f,
-          topk, values != nullptr, sort_by_value);
+  launch_topk_fp32_compact12_typed<1024, 4096, OutIndexT, true, true>(
+      input.data_ptr<float>(), indices, rows, input.size(1), input.stride(0),
+      output.stride(0), values, value_stride, nullptr, OutIndexT{0}, 0.0f,
+      topk, values != nullptr, sort_by_value, stream);
   if (abort_when_nan_found) launch_nan_guard(indices, rows, output.stride(0), stream);
 }
 
@@ -3240,7 +3238,7 @@ __device__ __forceinline__ void sort_selected_row_by_value_impl(
   int* s_hist = scratch + 3 * kValueSortFastMax;
   int* s_cursor = s_hist + kValueSortBuckets;
   int* s_prefix = s_cursor + kValueSortBuckets;
-  unsigned* s_low = reinterpret_cast<unsigned*>(s_prefix + kValueSortBuckets);
+  unsigned* s_low = reinterpret_cast<unsigned*>(s_prefix + kValueSortBuckets + 1);
   unsigned* s_high = s_low + 1;
   int* s_max_bucket = reinterpret_cast<int*>(s_low + 2);
 
@@ -3254,17 +3252,31 @@ __device__ __forceinline__ void sort_selected_row_by_value_impl(
   for (int b = tid; b < kValueSortBuckets; b += block_threads) s_hist[b] = 0;
   __syncthreads();
 
+  unsigned local_low = 0xFFFFFFFFu;
+  unsigned local_high = 0u;
   for (int i = tid; i < valid_count; i += block_threads) {
     const unsigned key = ordered_key(row_values[i]);
     s_key[i] = key;
     s_idx[i] = static_cast<int>(indices[i]);
-    atomicMin(s_low, key);
-    atomicMax(s_high, key);
+    local_low = key < local_low ? key : local_low;
+    local_high = key > local_high ? key : local_high;
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const unsigned other_low = __shfl_xor_sync(0xFFFFFFFFu, local_low, offset);
+    const unsigned other_high = __shfl_xor_sync(0xFFFFFFFFu, local_high, offset);
+    local_low = other_low < local_low ? other_low : local_low;
+    local_high = other_high > local_high ? other_high : local_high;
+  }
+  if ((tid & 31) == 0) {
+    atomicMin(s_low, local_low);
+    atomicMax(s_high, local_high);
   }
   __syncthreads();
 
   const unsigned low = *s_low;
   const unsigned span = *s_high - low;
+  if (span == 0u) return;
   for (int i = tid; i < valid_count; i += block_threads)
     atomicAdd(&s_hist[value_sort_bucket(s_key[i], low, span)], 1);
   __syncthreads();
@@ -3279,7 +3291,7 @@ __device__ __forceinline__ void sort_selected_row_by_value_impl(
       const int other = __shfl_up_sync(0xFFFFFFFFu, inclusive, offset);
       if (lane >= offset) inclusive += other;
     }
-    if (lane == 31) s_staged[warp] = inclusive;
+    if (tid < kValueSortBuckets && lane == 31) s_staged[warp] = inclusive;
     __syncthreads();
     if (warp == 0) {
       int warp_prefix = lane < (kValueSortBuckets / 32) ? s_staged[lane] : 0;
@@ -3322,33 +3334,60 @@ __device__ __forceinline__ void sort_selected_row_by_value_impl(
     for (int i = tid; i < valid_count; i += block_threads) {
       const int b = value_sort_bucket(s_key[i], low, span);
       const int position = atomicAdd(&s_cursor[b], 1);
-      s_staged[position] = i;
+      s_staged[position] = (b << 12) | i;
     }
     __syncthreads();
     for (int p = tid; p < valid_count; p += block_threads) {
-      const int i = s_staged[p];
+      const int entry = s_staged[p];
+      const int i = entry & 0xFFFu;
+      const int b = entry >> 12;
       const unsigned key = s_key[i];
-      const unsigned long long packed = value_sort_pack(key, s_idx[i]);
-      const int b = value_sort_bucket(key, low, span);
+      const int idx = s_idx[i];
       const int begin = s_prefix[b];
-      const int bucket_end = s_prefix[b] + s_hist[b];
+      const int bucket_end = s_prefix[b + 1];
       int greater_in_bucket = 0;
       for (int q = begin; q < bucket_end; ++q) {
-        const int j = s_staged[q];
-        if (value_sort_pack(s_key[j], s_idx[j]) > packed) ++greater_in_bucket;
+        const int j = s_staged[q] & 0xFFFu;
+        const unsigned kj = s_key[j];
+        if (kj > key || (kj == key && s_idx[j] > idx)) ++greater_in_bucket;
       }
       const int position = (valid_count - bucket_end) + greater_in_bucket;
-      indices[position] = static_cast<OutIndexT>(s_idx[i]);
+      indices[position] = static_cast<OutIndexT>(idx);
       row_values[position] = value_from_ordered_key(key);
     }
   } else {
+    int sort_width = 1;
+    while (sort_width < valid_count) sort_width <<= 1;
+    for (int i = valid_count + tid; i < sort_width; i += block_threads) {
+      s_key[i] = 0u;
+      s_idx[i] = -1;
+    }
+    __syncthreads();
+    for (int seq = 2; seq <= sort_width; seq <<= 1) {
+      for (int dist = seq >> 1; dist > 0; dist >>= 1) {
+        for (int pos = tid; pos < sort_width; pos += block_threads) {
+          const int partner = pos ^ dist;
+          if (partner <= pos) continue;
+          const bool descending = (pos & seq) == 0;
+          const unsigned kp = s_key[pos];
+          const unsigned kq = s_key[partner];
+          const int ip = s_idx[pos];
+          const int iq = s_idx[partner];
+          const bool swap = descending ? (kp < kq || (kp == kq && ip < iq))
+                                       : (kp > kq || (kp == kq && ip > iq));
+          if (swap) {
+            s_key[pos] = kq;
+            s_key[partner] = kp;
+            s_idx[pos] = iq;
+            s_idx[partner] = ip;
+          }
+        }
+        __syncthreads();
+      }
+    }
     for (int i = tid; i < valid_count; i += block_threads) {
-      const unsigned long long packed = value_sort_pack(s_key[i], s_idx[i]);
-      int greater = 0;
-      for (int j = 0; j < valid_count; ++j)
-        if (value_sort_pack(s_key[j], s_idx[j]) > packed) ++greater;
-      indices[greater] = static_cast<OutIndexT>(s_idx[i]);
-      row_values[greater] = value_from_ordered_key(s_key[i]);
+      indices[i] = static_cast<OutIndexT>(s_idx[i]);
+      row_values[i] = value_from_ordered_key(s_key[i]);
     }
   }
 }
@@ -4110,11 +4149,19 @@ pybind11::dict fp32_kernel_attrs() {
   musaFuncAttributes a{};
   (void)musaFuncGetAttributes(
       &a, reinterpret_cast<const void*>(
-              &topk_fp32_compact12_kernel<1024, 4096, int64_t>));
+              &topk_fp32_compact12_kernel<1024, 4096, int64_t, true, false,
+                                          true>));
+  musaFuncAttributes u{};
+  (void)musaFuncGetAttributes(
+      &u, reinterpret_cast<const void*>(
+              &topk_fp32_compact12_kernel<1024, 4096, int64_t, true, false,
+                                          false>));
   pybind11::dict d;
   d["numRegs"] = a.numRegs;
   d["localBytes"] = static_cast<int64_t>(a.localSizeBytes);
   d["sharedBytes"] = static_cast<int64_t>(a.sharedSizeBytes);
+  d["unsortedNumRegs"] = u.numRegs;
+  d["unsortedLocalBytes"] = static_cast<int64_t>(u.localSizeBytes);
   return d;
 }
 
