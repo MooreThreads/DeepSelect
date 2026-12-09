@@ -70,6 +70,14 @@ def _run_semantic_matrix() -> None:
                         return_value=False,
                     ),
                     _case(
+                        1,
+                        16384,
+                        512,
+                        dtype,
+                        index_dtype,
+                        return_value=False,
+                    ),
+                    _case(
                         3,
                         1602,
                         513,
