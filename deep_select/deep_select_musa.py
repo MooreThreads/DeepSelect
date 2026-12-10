@@ -68,7 +68,6 @@ def _can_use_fast_path(
 ) -> bool:
     if (
         input.dtype not in (torch.bfloat16, torch.float32)
-        or input.shape[0] == 0
         or (sorted_value and input.dtype != torch.float32)
         or output_index.dtype not in (torch.int32, torch.int64)
         or input.stride(-1) != 1
@@ -362,6 +361,9 @@ def topk(
             dtype=torch.int32,
             contiguous=True,
         )
+
+    if batch_size == 0:
+        return
 
     if _can_use_fast_path(
         input,

@@ -8,6 +8,9 @@
   fused value sorting up to `k <= 1024`.
 
 ### Fixed
+- MUSA: short-circuit zero-batch (`batch_size == 0`) `topk` calls after
+  argument and alignment validation so empty batches avoid fallback host
+  synchronization and remain `MUSAGraph`-safe.
 - MUSA: fix unwritten BF16 compact12 top-k indices when all keys in the cutoff bucket are selected.
 
 ### Changed
