@@ -287,10 +287,21 @@ def _run_native_cpp_adversarial_cases() -> None:
     bf16_compact_random = torch.randn(
         16, 65536, dtype=torch.bfloat16, device="musa"
     )
-    for compact_topk in (1, 513, 4096):
+    for compact_topk in (1, 513, 2048, 3072, 4096):
         _assert_indices_select_topk(
             bf16_compact_random, topk=compact_topk
         )
+    fp32_compact_random = torch.randn(
+        16, 65536, dtype=torch.float32, device="musa"
+    )
+    for compact_topk in (2048, 3072):
+        for index_dtype in (torch.int32, torch.int64):
+            _assert_indices_select_topk(
+                fp32_compact_random,
+                topk=compact_topk,
+                index_dtype=index_dtype,
+            )
+    del bf16_compact_random, fp32_compact_random
 
     fp32_width = 131072
     fp32_pattern = torch.tensor(
@@ -836,6 +847,33 @@ def _run_native_sample_survivor_cases() -> None:
         rtol=0,
         atol=0,
     )
+    del shifted, graph_output, selected
+
+    mid_x = torch.randn(256, 65536, dtype=torch.float32, device="musa")
+    for indices_type in (torch.int32, torch.int64):
+        for sorted_value, return_value in (
+            (False, False),
+            (False, True),
+            (True, True),
+        ):
+            _check_fp32_two_stage(
+                mid_x,
+                512,
+                sorted_value=sorted_value,
+                return_value=return_value,
+                indices_type=indices_type,
+            )
+    mid_x[:, 17] = float("nan")
+    _, mid_nan = deep_select.topk(
+        mid_x,
+        512,
+        sorted=True,
+        indices_type=torch.int32,
+        return_value=True,
+        abort_when_nan_found=False,
+    )
+    assert torch.all(mid_nan[:, 0] == 0x3F3F3F3F).item()
+    del mid_x, mid_nan
 
 
 def _run_native_bf16_sample_survivor_cases() -> None:
@@ -1468,12 +1506,14 @@ def _run_kernelkit_profile_case() -> None:
         "partial_fp32_histogram_kernel" in name
         or "topk_fp32_compact12_kernel" in name
         or "topk_fp32_scan_partitions" in name
+        or "topk_fp32_persist_kernel" in name
         for name in fp32_kernel_names
     ), fp32_kernel_names
     assert any(
         "finish_fp32_multi_kernel" in name
         or "topk_fp32_compact12_kernel" in name
         or "topk_fp32_finish_partitions" in name
+        or "topk_fp32_persist_kernel" in name
         for name in fp32_kernel_names
     ), fp32_kernel_names
 
@@ -1504,16 +1544,455 @@ def _run_kernelkit_profile_case() -> None:
     ), fp32_large_kernel_names
 
 
+def _run_fp32_persist_cases() -> None:
+    prior = os.environ.get("DEEP_SELECT_MUSA_FP32_TWO_STAGE")
+    os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+    try:
+        for rows, width in ((1, 131072), (2, 262144), (6, 262144), (8, 524288)):
+            x = torch.randn(rows, width, dtype=torch.float32, device="musa")
+            for k in (512, 1024, 2048):
+                for indices_type in (torch.int32, torch.int64):
+                    for sorted_value, return_value in (
+                        (False, False),
+                        (False, True),
+                        (True, True),
+                    ):
+                        _check_fp32_two_stage(
+                            x,
+                            k,
+                            sorted_value=sorted_value,
+                            return_value=return_value,
+                            indices_type=indices_type,
+                        )
+            del x
+
+        # Exercise exact bucket cutoff, candidate buffer, and overflow tie paths.
+        exact = torch.full((2, 262144), -1.0, dtype=torch.float32, device="musa")
+        exact[:, :512] = 4.0
+        _check_fp32_two_stage_modes(exact, (512, 1024))
+        del exact
+
+        overflow = torch.full(
+            (2, 262144), -1.0, dtype=torch.float32, device="musa"
+        )
+        overflow[:, :200] = 5.0
+        overflow[:, 200:32768] = 1.0
+        _check_fp32_two_stage_modes(overflow, (512, 1024, 2048))
+        del overflow
+
+        all_equal = torch.full(
+            (4, 262144), 2.0, dtype=torch.float32, device="musa"
+        )
+        _check_fp32_two_stage_modes(all_equal, (512, 1024))
+        del all_equal
+
+        nan_x = torch.randn(4, 262144, dtype=torch.float32, device="musa")
+        nan_x[:, 17] = float("nan")
+        for k in (512, 1024, 2048):
+            for sorted_value, return_value in ((False, False), (True, True)):
+                _, nan_idxs = deep_select.topk(
+                    nan_x,
+                    k,
+                    sorted=sorted_value,
+                    indices_type=torch.int32,
+                    return_value=return_value,
+                    abort_when_nan_found=False,
+                )
+                assert torch.all(nan_idxs[:, 0] == 0x3F3F3F3F).item()
+        del nan_x
+
+        for rows, k in ((1, 1024), (6, 512)):
+            gx = torch.randn(rows, 262144, dtype=torch.float32, device="musa")
+            gout = torch.empty(rows, k, dtype=torch.int32, device="musa")
+            captured: list[tuple[torch.Tensor | None, torch.Tensor]] = []
+
+            def run_graph() -> None:
+                captured.clear()
+                captured.append(
+                    deep_select.topk(
+                        gx,
+                        k,
+                        sorted=True,
+                        indices_type=torch.int32,
+                        return_value=True,
+                        abort_when_nan_found=False,
+                    )
+                )
+                deep_select.topk(
+                    gx,
+                    k,
+                    output_idx=gout,
+                    indices_type=torch.int32,
+                    return_value=False,
+                    abort_when_nan_found=False,
+                )
+
+            stream = torch.musa.Stream()
+            with torch.musa.stream(stream):
+                run_graph()
+            stream.synchronize()
+            graph = torch.musa.MUSAGraph()
+            with torch.musa.graph(graph, stream=stream):
+                run_graph()
+            for _ in range(2):
+                gx.normal_()
+                graph.replay()
+                torch.musa.synchronize()
+                gvals, gidxs = captured[0]
+                expected_vals = torch.topk(gx, k, dim=1, sorted=True).values
+                torch.testing.assert_close(gvals, expected_vals, rtol=0, atol=0)
+                torch.testing.assert_close(
+                    torch.gather(gx, 1, gidxs.to(torch.int64)),
+                    expected_vals,
+                    rtol=0,
+                    atol=0,
+                )
+                torch.testing.assert_close(
+                    torch.sort(
+                        torch.gather(gx, 1, gout.to(torch.int64)),
+                        dim=1,
+                        descending=True,
+                    ).values,
+                    expected_vals,
+                    rtol=0,
+                    atol=0,
+                )
+
+        if torch.musa.get_device_capability() == (3, 1):
+            px = torch.randn(1, 262144, dtype=torch.float32, device="musa")
+            pout = torch.empty(1, 1024, dtype=torch.int32, device="musa")
+            names = kk.bench(
+                lambda: deep_select.topk(
+                    px,
+                    1024,
+                    output_idx=pout,
+                    indices_type=torch.int32,
+                    return_value=False,
+                    abort_when_nan_found=False,
+                ),
+                num_tests=2,
+                flush_l2=False,
+            ).get_kernel_names()
+            assert any("topk_fp32_persist_kernel" in n for n in names), names
+    finally:
+        if prior is None:
+            os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+        else:
+            os.environ["DEEP_SELECT_MUSA_FP32_TWO_STAGE"] = prior
+
+
+def _run_fp32_persist_concurrency_cases() -> None:
+    for num_sms in (16, 32, 56, 64):
+        for rows in (1, 2, 4, 6, 8):
+            parts = musa_cpp._fp32_persist_parts(
+                rows, 262144, num_sms * 2, num_sms
+            )
+            if parts is not None:
+                assert rows * parts < num_sms, (num_sms, rows, parts)
+
+    for rows in (1, 2, 3, 4, 6, 8):
+        parts = musa_cpp._fp32_persist_parts(rows, 262144, 112, 56)
+        assert parts is not None and rows * parts == 48, (rows, parts)
+    assert musa_cpp._fp32_persist_parts(4, 262144, 24, 56) == 6
+
+    prior = os.environ.get("DEEP_SELECT_MUSA_FP32_TWO_STAGE")
+    os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+    try:
+        main_stream = torch.musa.Stream()
+        aux_stream = torch.musa.Stream()
+        aux_a = torch.randn(1024, 1024, dtype=torch.float32, device="musa")
+        aux_b = torch.randn(1024, 1024, dtype=torch.float32, device="musa")
+        aux_expected = torch.mm(aux_a, aux_b)
+
+        for rows, k, sorted_value, return_value in (
+            (1, 1024, True, True),
+            (8, 512, False, False),
+        ):
+            x = torch.randn(rows, 262144, dtype=torch.float32, device="musa")
+            expected_vals = torch.topk(x, k, dim=1, sorted=True).values
+            out_idx = torch.empty(rows, k, dtype=torch.int32, device="musa")
+            torch.musa.synchronize()
+
+            last_vals = None
+            aux_out = None
+            for _ in range(6):
+                with torch.musa.stream(aux_stream):
+                    aux_out = torch.mm(aux_a, aux_b)
+                with torch.musa.stream(main_stream):
+                    last_vals, _ = deep_select.topk(
+                        x,
+                        k,
+                        sorted=sorted_value,
+                        indices_type=torch.int32,
+                        output_idx=out_idx,
+                        return_value=return_value,
+                        abort_when_nan_found=False,
+                    )
+
+            aux_stream.synchronize()
+            main_stream.synchronize()
+
+            torch.testing.assert_close(
+                aux_out, aux_expected, rtol=1e-4, atol=1e-4
+            )
+            ordered = torch.sort(out_idx, dim=1).values
+            assert torch.all(ordered[:, 1:] != ordered[:, :-1]).item()
+            gathered = torch.gather(x, 1, out_idx.to(torch.int64))
+            if sorted_value:
+                assert last_vals is not None
+                torch.testing.assert_close(
+                    last_vals, expected_vals, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    gathered, expected_vals, rtol=0, atol=0
+                )
+            else:
+                assert last_vals is None
+                torch.testing.assert_close(
+                    torch.sort(gathered, dim=1, descending=True).values,
+                    expected_vals,
+                    rtol=0,
+                    atol=0,
+                )
+    finally:
+        if prior is None:
+            os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+        else:
+            os.environ["DEEP_SELECT_MUSA_FP32_TWO_STAGE"] = prior
+
+
+def _run_sort_output_fused_cases() -> None:
+    offsets = torch.tensor([3, 7, 11, 13], dtype=torch.int32, device="musa")
+    for dtype in (torch.bfloat16, torch.float32):
+        x = torch.randn(4, 32768, dtype=dtype, device="musa")
+        for topk in (512, 1024):
+            expected = torch.topk(x, topk, dim=1, sorted=True).values
+            for indices_type in (torch.int32, torch.int64):
+                for return_value in (False, True):
+                    vals, idxs = deep_select.topk(
+                        x,
+                        topk,
+                        sorted_index=True,
+                        output_idx_offset=offsets,
+                        indices_type=indices_type,
+                        return_value=return_value,
+                        abort_when_nan_found=False,
+                    )
+                    assert torch.all(idxs[:, 1:] > idxs[:, :-1]).item()
+                    unshifted = idxs.to(torch.int64) - offsets.to(
+                        torch.int64
+                    ).unsqueeze(1)
+                    gathered = torch.gather(x, 1, unshifted)
+                    torch.testing.assert_close(
+                        torch.sort(gathered, dim=1, descending=True).values,
+                        expected,
+                        rtol=0,
+                        atol=0,
+                    )
+                    if return_value:
+                        torch.testing.assert_close(
+                            vals, gathered, rtol=0, atol=0
+                        )
+                    else:
+                        assert vals is None
+        if dtype == torch.bfloat16:
+            out = torch.empty(4, 512, dtype=torch.int32, device="musa")
+            names = kk.bench(
+                lambda: deep_select.topk(
+                    x,
+                    512,
+                    sorted_index=True,
+                    output_idx=out,
+                    output_idx_offset=offsets,
+                    indices_type=torch.int32,
+                    return_value=False,
+                    abort_when_nan_found=False,
+                ),
+                num_tests=2,
+                flush_l2=False,
+            ).get_kernel_names()
+            assert any("sort_output_offset_kernel" in n for n in names), names
+
+
+def _assert_raises_runtime_error(fn) -> None:
+    try:
+        fn()
+    except RuntimeError:
+        return
+    raise AssertionError("expected RuntimeError")
+
+
+def _run_zero_batch_cases() -> None:
+    empty_end = torch.empty(0, dtype=torch.int32, device="musa")
+    empty_offset = torch.empty(0, dtype=torch.int32, device="musa")
+
+    for dtype in (torch.bfloat16, torch.float32):
+        modes = [
+            (False, False, False, True),
+            (False, True, True, False),
+        ]
+        if dtype == torch.float32:
+            modes.append((True, False, True, True))
+
+        for width in (32768, 131072):
+            x = torch.empty(0, width, dtype=dtype, device="musa")
+            for topk in (512, 2048):
+                for indices_type in (torch.int32, torch.int64):
+                    for end in (None, empty_end):
+                        for offset in (None, empty_offset):
+                            for (
+                                sorted_value,
+                                sorted_index,
+                                return_value,
+                                abort_nan,
+                            ) in modes:
+                                vals, idxs = deep_select.topk(
+                                    x,
+                                    topk,
+                                    sorted=sorted_value,
+                                    end=end,
+                                    indices_type=indices_type,
+                                    sorted_index=sorted_index,
+                                    output_idx_offset=offset,
+                                    return_value=return_value,
+                                    abort_when_nan_found=abort_nan,
+                                )
+                                if return_value:
+                                    assert vals is not None
+                                    assert vals.shape == (0, topk)
+                                    assert vals.dtype == dtype
+                                    assert vals.device == x.device
+                                else:
+                                    assert vals is None
+                                assert idxs.shape == (0, topk)
+                                assert idxs.dtype == indices_type
+                                assert idxs.device == x.device
+
+                prealloc = torch.empty(0, topk, dtype=torch.int32, device="musa")
+                vals, idxs = deep_select.topk(
+                    x,
+                    topk,
+                    end=empty_end,
+                    indices_type=torch.int32,
+                    sorted_index=True,
+                    output_idx=prealloc,
+                    output_idx_offset=empty_offset,
+                    return_value=False,
+                    abort_when_nan_found=True,
+                )
+                assert vals is None
+                assert idxs is prealloc
+
+            # Verify graph capture/replay performs no host sync on batch_size == 0.
+            gout = torch.empty(0, 512, dtype=torch.int32, device="musa")
+            captured: list[tuple[torch.Tensor | None, torch.Tensor]] = []
+
+            def run_zero_graph() -> None:
+                captured.clear()
+                deep_select.topk(
+                    x,
+                    512,
+                    output_idx=gout,
+                    indices_type=torch.int32,
+                    return_value=False,
+                    abort_when_nan_found=True,
+                )
+                captured.append(
+                    deep_select.topk(
+                        x,
+                        2048,
+                        end=empty_end,
+                        indices_type=torch.int64,
+                        sorted_index=True,
+                        output_idx_offset=empty_offset,
+                        return_value=True,
+                        abort_when_nan_found=True,
+                    )
+                )
+                if dtype == torch.float32:
+                    captured.append(
+                        deep_select.topk(
+                            x,
+                            512,
+                            sorted=True,
+                            end=empty_end,
+                            indices_type=torch.int32,
+                            output_idx_offset=empty_offset,
+                            return_value=True,
+                            abort_when_nan_found=True,
+                        )
+                    )
+
+            capture_stream = torch.musa.Stream()
+            with torch.musa.stream(capture_stream):
+                run_zero_graph()
+            capture_stream.synchronize()
+            graph = torch.musa.MUSAGraph()
+            with torch.musa.graph(graph, stream=capture_stream):
+                run_zero_graph()
+            for _ in range(2):
+                graph.replay()
+            torch.musa.synchronize()
+            vals_2048, idxs_2048 = captured[0]
+            assert vals_2048 is not None and vals_2048.shape == (0, 2048)
+            assert idxs_2048.shape == (0, 2048) and idxs_2048.dtype == torch.int64
+            if dtype == torch.float32:
+                vals_512, idxs_512 = captured[1]
+                assert vals_512 is not None and vals_512.shape == (0, 512)
+                assert idxs_512.shape == (0, 512) and idxs_512.dtype == torch.int32
+
+        # Input validation and 32B alignment checks still apply at batch_size == 0.
+        bad_input = torch.empty(0, 32769, dtype=dtype, device="musa")
+        _assert_raises_runtime_error(
+            lambda: deep_select.topk(bad_input, 512, return_value=False)
+        )
+        valid_input = torch.empty(0, 32768, dtype=dtype, device="musa")
+        bad_out = torch.empty(0, 513, dtype=torch.int32, device="musa")
+        _assert_raises_runtime_error(
+            lambda: deep_select.topk(
+                valid_input,
+                513,
+                output_idx=bad_out,
+                indices_type=torch.int32,
+                return_value=False,
+            )
+        )
+        bad_vec = torch.empty(1, dtype=torch.int32, device="musa")
+        _assert_raises_runtime_error(
+            lambda: deep_select.topk(
+                valid_input, 512, end=bad_vec, return_value=False
+            )
+        )
+        _assert_raises_runtime_error(
+            lambda: deep_select.topk(
+                valid_input, 512, output_idx_offset=bad_vec, return_value=False
+            )
+        )
+
+    bf16_empty = torch.empty(0, 32768, dtype=torch.bfloat16, device="musa")
+    _assert_raises_runtime_error(
+        lambda: deep_select.topk(bf16_empty, 512, sorted=True, return_value=True)
+    )
+    fp32_empty = torch.empty(0, 32768, dtype=torch.float32, device="musa")
+    _assert_raises_runtime_error(
+        lambda: deep_select.topk(fp32_empty, 512, sorted=True, return_value=False)
+    )
+
+
 def main() -> None:
     torch.set_default_device("musa")
     assert deep_select.get_stride_requirement() == (32, 32)
     _run_semantic_matrix()
+    _run_zero_batch_cases()
     _run_nan_cases()
     _run_native_cpp_adversarial_cases()
     _run_native_topk_tiers()
     _run_native_value_cases()
     _run_native_sort_epilogue_cases()
+    _run_sort_output_fused_cases()
     _run_fp32_two_stage_cases()
+    _run_fp32_persist_cases()
+    _run_fp32_persist_concurrency_cases()
     _run_native_sample_survivor_cases()
     _run_native_bf16_sample_survivor_cases()
     _run_native_offset_nan_cases()
