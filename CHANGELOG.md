@@ -8,6 +8,9 @@
   fused value sorting up to `k <= 1024`.
 
 ### Fixed
+- MUSA: abort with a device fault on `persist_grid_barrier` spin-limit
+  timeout instead of continuing with partial histograms, and reserve SM
+  headroom in `_fp32_persist_parts` for concurrent streams.
 - MUSA: short-circuit zero-batch (`batch_size == 0`) `topk` calls after
   argument and alignment validation so empty batches avoid fallback host
   synchronization and remain `MUSAGraph`-safe.

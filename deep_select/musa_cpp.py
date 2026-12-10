@@ -121,7 +121,8 @@ def _fp32_persist_parts(
     min_width = _FP32_PERSIST_MIN_WIDTH if rows <= 2 else 262144
     if width < min_width:
         return None
-    cta_cap = min(max_resident_ctas, num_sms)
+    sm_budget = num_sms - max(1, num_sms // 7) if num_sms >= 8 else num_sms
+    cta_cap = min(max_resident_ctas, sm_budget)
     if cta_cap < rows * 2:
         return None
     min_elems_per_cta = 4096

@@ -1681,6 +1681,86 @@ def _run_fp32_persist_cases() -> None:
             os.environ["DEEP_SELECT_MUSA_FP32_TWO_STAGE"] = prior
 
 
+def _run_fp32_persist_concurrency_cases() -> None:
+    for num_sms in (16, 32, 56, 64):
+        for rows in (1, 2, 4, 6, 8):
+            parts = musa_cpp._fp32_persist_parts(
+                rows, 262144, num_sms * 2, num_sms
+            )
+            if parts is not None:
+                assert rows * parts < num_sms, (num_sms, rows, parts)
+
+    for rows in (1, 2, 3, 4, 6, 8):
+        parts = musa_cpp._fp32_persist_parts(rows, 262144, 112, 56)
+        assert parts is not None and rows * parts == 48, (rows, parts)
+    assert musa_cpp._fp32_persist_parts(4, 262144, 24, 56) == 6
+
+    prior = os.environ.get("DEEP_SELECT_MUSA_FP32_TWO_STAGE")
+    os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+    try:
+        main_stream = torch.musa.Stream()
+        aux_stream = torch.musa.Stream()
+        aux_a = torch.randn(1024, 1024, dtype=torch.float32, device="musa")
+        aux_b = torch.randn(1024, 1024, dtype=torch.float32, device="musa")
+        aux_expected = torch.mm(aux_a, aux_b)
+
+        for rows, k, sorted_value, return_value in (
+            (1, 1024, True, True),
+            (8, 512, False, False),
+        ):
+            x = torch.randn(rows, 262144, dtype=torch.float32, device="musa")
+            expected_vals = torch.topk(x, k, dim=1, sorted=True).values
+            out_idx = torch.empty(rows, k, dtype=torch.int32, device="musa")
+            torch.musa.synchronize()
+
+            last_vals = None
+            aux_out = None
+            for _ in range(6):
+                with torch.musa.stream(aux_stream):
+                    aux_out = torch.mm(aux_a, aux_b)
+                with torch.musa.stream(main_stream):
+                    last_vals, _ = deep_select.topk(
+                        x,
+                        k,
+                        sorted=sorted_value,
+                        indices_type=torch.int32,
+                        output_idx=out_idx,
+                        return_value=return_value,
+                        abort_when_nan_found=False,
+                    )
+
+            aux_stream.synchronize()
+            main_stream.synchronize()
+
+            torch.testing.assert_close(
+                aux_out, aux_expected, rtol=1e-4, atol=1e-4
+            )
+            ordered = torch.sort(out_idx, dim=1).values
+            assert torch.all(ordered[:, 1:] != ordered[:, :-1]).item()
+            gathered = torch.gather(x, 1, out_idx.to(torch.int64))
+            if sorted_value:
+                assert last_vals is not None
+                torch.testing.assert_close(
+                    last_vals, expected_vals, rtol=0, atol=0
+                )
+                torch.testing.assert_close(
+                    gathered, expected_vals, rtol=0, atol=0
+                )
+            else:
+                assert last_vals is None
+                torch.testing.assert_close(
+                    torch.sort(gathered, dim=1, descending=True).values,
+                    expected_vals,
+                    rtol=0,
+                    atol=0,
+                )
+    finally:
+        if prior is None:
+            os.environ.pop("DEEP_SELECT_MUSA_FP32_TWO_STAGE", None)
+        else:
+            os.environ["DEEP_SELECT_MUSA_FP32_TWO_STAGE"] = prior
+
+
 def _run_sort_output_fused_cases() -> None:
     offsets = torch.tensor([3, 7, 11, 13], dtype=torch.int32, device="musa")
     for dtype in (torch.bfloat16, torch.float32):
@@ -1912,6 +1992,7 @@ def main() -> None:
     _run_sort_output_fused_cases()
     _run_fp32_two_stage_cases()
     _run_fp32_persist_cases()
+    _run_fp32_persist_concurrency_cases()
     _run_native_sample_survivor_cases()
     _run_native_bf16_sample_survivor_cases()
     _run_native_offset_nan_cases()

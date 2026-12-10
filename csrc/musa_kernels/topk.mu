@@ -4143,6 +4143,11 @@ __device__ __forceinline__ void persist_grid_barrier(volatile int* bar,
       int spins = 0;
       while (*gen == observed && ++spins < kPersistMaxSpins) {
       }
+      if (*gen == observed) {
+        // Fault via null store: __trap() adds a 16 KB/thread frame and
+        // __assert_fail() adds per-CTA runtime launch overhead on MP31.
+        *reinterpret_cast<volatile int*>(0) = 0xDEAD;
+      }
     }
   }
   __syncthreads();
