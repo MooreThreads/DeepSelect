@@ -7,9 +7,6 @@
 #include <torch_musa/csrc/core/MUSAGuard.h>
 #include <torch_musa/csrc/core/MUSAStream.h>
 
-#include <mutlass/arch/barrier.hpp>
-#include <mute/tensor.hpp>
-
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -103,7 +100,7 @@ __device__ __forceinline__ void store_topk_result(
 }
 
 __device__ __host__ __forceinline__ constexpr bool compact12_topk_ok(int topk) {
-  return topk <= 1024 || topk >= 4096;
+  return topk > 0 && topk <= kMaxTopK;
 }
 
 __device__ __forceinline__ void warp_select(
@@ -914,159 +911,6 @@ void topk_bf16_sample_survivor_kernel(
     store_topk_result(
         indices, row_values, return_value, position,
         selected_indices[position], selected_values[position]);
-  __syncthreads();
-  if (tid == 0 && nan_count > 0)
-    indices[0] = static_cast<OutIndexT>(kNanSentinel);
-}
-
-template <typename OutIndexT>
-__global__ __launch_bounds__(1024, 1)
-void topk_bf16_tme_survivor_kernel(
-    const __mt_bfloat16* __restrict__ input,
-    OutIndexT* __restrict__ output, int64_t width, int64_t input_stride,
-    int64_t output_stride, __mt_bfloat16* __restrict__ values,
-    int64_t value_stride, bool return_value) {
-  constexpr int kTileElements = 24384;
-  constexpr int kIncomingCapacity = 1408;
-  constexpr int kTopK = 512;
-
-  __shared__ __align__(256) __mt_bfloat16 tile[kTileElements];
-  __shared__ __mt_bfloat16 incoming_values[kIncomingCapacity];
-  __shared__ int incoming_indices[kIncomingCapacity];
-  __shared__ __mt_bfloat16 survivor_values[2][kTopK];
-  __shared__ int survivor_indices[2][kTopK];
-  __shared__ int histogram[256];
-  __shared__ int incoming_count;
-  __shared__ int incoming_before;
-  __shared__ int incoming_overflow;
-  __shared__ int output_count;
-  __shared__ int threshold_hi;
-  __shared__ int threshold_lo;
-  __shared__ int remain;
-  __shared__ int nan_count;
-
-  mutlass::arch::allocate_async_barriers(1);
-  mutlass::arch::AsyncTransactionBarrier tme_barrier0{0};
-  if (threadIdx.x == 0) {
-    tme_barrier0.init(1);
-    incoming_count = 0;
-    nan_count = 0;
-  }
-  __syncthreads();
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int threads = static_cast<int>(blockDim.x);
-  const int row_index = static_cast<int>(blockIdx.x);
-  const __mt_bfloat16* row =
-      input + static_cast<int64_t>(row_index) * input_stride;
-  OutIndexT* indices =
-      output + static_cast<int64_t>(row_index) * output_stride;
-  __mt_bfloat16* row_values =
-      values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
-  int survivor_count = 0;
-  int survivor_buffer = 0;
-  uint16_t pivot_key = 0;
-
-  for (int64_t chunk_base = 0; chunk_base < width;
-       chunk_base += kTileElements) {
-    const int chunk_count = static_cast<int>(
-        width - chunk_base < kTileElements ? width - chunk_base
-                                           : kTileElements);
-    __mt_bfloat16* current_tile = tile;
-    if (chunk_count == kTileElements) {
-      if (tid < 32) {
-        tme_barrier0.expect_transaction(
-            kTileElements * sizeof(__mt_bfloat16));
-        mute::MP31_BLK_COPY_G2S::copy(
-            row + chunk_base, tme_barrier0.get_barrier_id(), tile,
-            kTileElements * sizeof(__mt_bfloat16));
-        const auto phase = tme_barrier0.arrive<true>();
-        tme_barrier0.wait(phase);
-      }
-    } else {
-      for (int position = tid; position < chunk_count;
-           position += threads)
-        current_tile[position] = row[chunk_base + position];
-    }
-    __syncthreads();
-
-    if (survivor_count == 0) {
-      const int next_buffer = survivor_buffer ^ 1;
-      pivot_key = select_bf16_survivor_high8<true>(
-          0, survivor_values[survivor_buffer],
-          survivor_indices[survivor_buffer], 0, incoming_values,
-          incoming_indices, current_tile, chunk_count,
-          static_cast<int>(chunk_base), 0,
-          survivor_values[next_buffer], survivor_indices[next_buffer],
-          histogram, &output_count, &threshold_hi, &threshold_lo, &remain,
-          &nan_count);
-      survivor_buffer = next_buffer;
-      survivor_count = kTopK;
-      if (tid == 0) incoming_count = 0;
-      __syncthreads();
-    } else {
-      if (tid == 0) {
-        incoming_before = incoming_count;
-        incoming_overflow = 0;
-      }
-      __syncthreads();
-      for (int position = tid; position < chunk_count;
-           position += threads) {
-        const __mt_bfloat16 value = current_tile[position];
-        if (is_nan_key(raw_bits(value))) atomicAdd(&nan_count, 1);
-        if (ordered_key(value) >= pivot_key) {
-          const int incoming = atomicAdd(&incoming_count, 1);
-          if (incoming < kIncomingCapacity) {
-            incoming_values[incoming] = value;
-            incoming_indices[incoming] =
-                static_cast<int>(chunk_base) + position;
-          } else {
-            atomicExch(&incoming_overflow, 1);
-          }
-        }
-      }
-      __syncthreads();
-
-      if (incoming_overflow != 0) {
-        const int next_buffer = survivor_buffer ^ 1;
-        pivot_key = select_bf16_survivor_high8<false>(
-            survivor_count, survivor_values[survivor_buffer],
-            survivor_indices[survivor_buffer], incoming_before,
-            incoming_values, incoming_indices, current_tile, chunk_count,
-            static_cast<int>(chunk_base), pivot_key,
-            survivor_values[next_buffer], survivor_indices[next_buffer],
-            histogram, &output_count, &threshold_hi, &threshold_lo, &remain,
-            &nan_count);
-        survivor_buffer = next_buffer;
-        survivor_count = kTopK;
-        if (tid == 0) incoming_count = 0;
-        __syncthreads();
-      }
-    }
-
-    const bool last_chunk = chunk_base + chunk_count == width;
-    if (last_chunk && incoming_count != 0) {
-      const int next_buffer = survivor_buffer ^ 1;
-      pivot_key = select_bf16_survivor_high8<false>(
-          survivor_count, survivor_values[survivor_buffer],
-          survivor_indices[survivor_buffer], incoming_count,
-          incoming_values, incoming_indices, current_tile, 0, 0, 0,
-          survivor_values[next_buffer], survivor_indices[next_buffer],
-          histogram, &output_count, &threshold_hi, &threshold_lo, &remain,
-          &nan_count);
-      survivor_buffer = next_buffer;
-      survivor_count = kTopK;
-      if (tid == 0) incoming_count = 0;
-      __syncthreads();
-    }
-
-  }
-
-  for (int position = tid; position < kTopK; position += threads)
-    store_topk_result(
-        indices, row_values, return_value, position,
-        survivor_indices[survivor_buffer][position],
-        survivor_values[survivor_buffer][position]);
   __syncthreads();
   if (tid == 0 && nan_count > 0)
     indices[0] = static_cast<OutIndexT>(kNanSentinel);

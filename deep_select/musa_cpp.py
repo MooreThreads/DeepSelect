@@ -37,6 +37,12 @@ def _device_capability(device_index: int) -> tuple[int, int]:
     return torch.musa.get_device_capability(device_index)
 
 
+def _device_index(device: torch.device | None = None) -> int:
+    if device is None or device.index is None:
+        return torch.musa.current_device()
+    return device.index
+
+
 def _get_scratch(
     cache: dict[tuple[Any, ...], torch.Tensor],
     device: torch.device,
@@ -130,6 +136,8 @@ def launch_topk_bf16(
     rows = input.shape[0]
     width = input.shape[1]
     topk = output.shape[1]
+    dev_idx = _device_index(input.device)
+    cap = _device_capability(dev_idx)
     parts = (
         _persist_parts(rows, width)
         if (
@@ -150,12 +158,7 @@ def launch_topk_bf16(
         parts is not None
         and width <= _PERSIST_SHORT_MAX_WIDTH
         and topk <= _PERSIST_SHORT_MAX_TOPK
-        and _device_capability(
-            input.device.index
-            if input.device.index is not None
-            else torch.musa.current_device()
-        )
-        == (3, 1)
+        and cap == (3, 1)
     ):
         parts = None
     if parts is not None:
@@ -163,11 +166,7 @@ def launch_topk_bf16(
         if (
             rows == 1
             and width >= parts * _PERSIST_1024_MIN_ELEMS_PER_CTA
-            and _device_capability(
-                input.device.index
-                if input.device.index is not None
-                else torch.musa.current_device()
-            ) == (3, 1)
+            and cap == (3, 1)
         ):
             threads = 1024
         scratch = _get_scratch(
@@ -234,6 +233,8 @@ def launch_topk_fp32(
     """Returns True when the selector already ordered the values itself."""
     rows, width = input.shape
     topk = output.shape[1]
+    dev_idx = _device_index(input.device)
+    cap = _device_capability(dev_idx)
     if (
         os.getenv("DEEP_SELECT_MUSA_FP32_TWO_STAGE") == "1"
         and end is None
@@ -242,12 +243,7 @@ def launch_topk_fp32(
         and width % 4 == 0
         and 128 <= topk <= 2048
         and input.is_contiguous()
-        and _device_capability(
-            input.device.index
-            if input.device.index is not None
-            else torch.musa.current_device()
-        )
-        == (3, 1)
+        and cap == (3, 1)
     ):
         parts = 8 if rows > 8 and 512 < topk <= 1024 else _TWO_STAGE_PARTS
         module = _module()
