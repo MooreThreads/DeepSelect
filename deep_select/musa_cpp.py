@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from enum import IntEnum
 import functools
 import hashlib
 import importlib
@@ -32,6 +33,12 @@ _PERSIST_MAX_TOPK = 2048
 _PERSIST_1024_MIN_ELEMS_PER_CTA = 8192
 _PERSIST_SHORT_MAX_WIDTH = 32768
 _PERSIST_SHORT_MAX_TOPK = 512
+
+
+class KernelSortOrder(IntEnum):
+    NONE = 0
+    VALUE = 1
+    INDEX = 2
 
 
 @functools.lru_cache(maxsize=None)
@@ -237,7 +244,12 @@ def launch_topk_bf16(
             abort_when_nan_found,
         )
         return
-    if end is None and rows <= 8 and width > 131072:
+    if (
+        end is None
+        and rows <= 8
+        and width > 131072
+        and input.is_contiguous()
+    ):
         parts = 48 if width >= 1048576 else 32
         scratch = _get_scratch(
             _scratch_cache,
@@ -281,8 +293,9 @@ def launch_topk_fp32(
     value_fill: float = float("-inf"),
     abort_when_nan_found: bool = True,
     sort_by_value: bool = False,
-) -> bool:
-    """Returns True when the selector already ordered the values itself."""
+    sort_by_index: bool = False,
+) -> KernelSortOrder:
+    """Returns which ordering the selector already produced in-kernel."""
     rows, width = input.shape
     topk = output.shape[1]
     dev_idx = _device_index(input.device)
@@ -313,7 +326,7 @@ def launch_topk_fp32(
                 input, output, scratch, output_value,
                 fused_sort, abort_when_nan_found, parts,
             )
-            return fused_sort
+            return KernelSortOrder.VALUE if fused_sort else KernelSortOrder.NONE
     fp32_persist_launch = getattr(module, "topk_fp32_persist", None)
     if (
         fp32_persist_launch is not None
@@ -342,8 +355,9 @@ def launch_topk_fp32(
                 zero=True,
                 dev_idx=dev_idx,
             )
-            return bool(
-                fp32_persist_launch(
+            return (
+                KernelSortOrder.VALUE
+                if fp32_persist_launch(
                     input,
                     output,
                     scratch,
@@ -353,6 +367,7 @@ def launch_topk_fp32(
                     abort_when_nan_found,
                     sort_by_value,
                 )
+                else KernelSortOrder.NONE
             )
     if (
         end is None
@@ -377,17 +392,20 @@ def launch_topk_fp32(
             output_value,
             abort_when_nan_found,
         )
-        return False
-    return bool(
-        module.topk_fp32(
-            input,
-            output,
-            output_value,
-            end,
-            idx_fill,
-            value_fill,
-            abort_when_nan_found,
-            sort_by_value,
+        return KernelSortOrder.NONE
+    return KernelSortOrder(
+        int(
+            module.topk_fp32(
+                input,
+                output,
+                output_value,
+                end,
+                idx_fill,
+                value_fill,
+                abort_when_nan_found,
+                sort_by_value,
+                sort_by_index,
+            )
         )
     )
 

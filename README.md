@@ -24,7 +24,7 @@ This scenario covers:
 - Input dtype: `torch.bfloat16`
 - `batch_size`: $1 \sim +\infty$ (both large and small batch sizes are optimized)
 - `vocab_size`: $1 \sim +\infty$ (both large and small vocabularies are optimized)
-- `topk`: small (must be $\le 4096$; larger values are not supported), mainly optimized for `topk=512` (i.e., DeepSeek V4's `topk`)
+- `topk`: small (must be $\le 4096$ on CUDA/Ascend; MUSA supports up to $16384$, see [`docs/environment_variables.md`](docs/environment_variables.md)), mainly optimized for `topk=512` (i.e., DeepSeek V4's `topk`)
 
 Recommendations:
 - Disable `sorted_index` unless the output has to be ordered by index; enabling it costs performance.
@@ -36,7 +36,7 @@ This scenario covers:
 - Input dtype: `torch.float32`
 - `batch_size`: $1 \sim +\infty$
 - `vocab_size`: around 128K
-- `topk`: small (must be $\le 4096$; larger values are not supported)
+- `topk`: small (must be $\le 4096$ on CUDA; MUSA supports up to $16384$)
 
 The CUDA and MUSA implementations support both `torch.float32` and
 `torch.bfloat16`. The Ascend implementation supports `torch.bfloat16` only.
@@ -157,12 +157,15 @@ values, indices = deep_select.topk(
 # indices: (batch_size, topk) of indices_type
 ```
 
-Use `device="musa"` after importing `torch_musa` for the MUSA backend. Its
-native path covers every non-empty CUDA-supported combination: BF16/FP32,
-`topk=1..4096`, int32/int64 output, values, per-row `end`, custom OOB fills,
-index offset, both sorting modes, and NaN abort. Selection, short-row copy/fill,
-sorting, offset, and the NaN guard all run in the MUSA C++/`.mu` extension; no
-TileLang or PyTorch TopK fallback is used for those calls.
+Use `device="musa"` after importing `torch_musa` for the MUSA backend. It
+supports BF16/FP32, `topk=1..16384`, int32/int64 output, values, per-row `end`,
+custom OOB fills, index offset, both sorting modes, and NaN abort. Its native
+path covers every non-empty CUDA-supported combination (`topk=1..4096`) and
+extends to `16384` (see
+[`docs/environment_variables.md`](docs/environment_variables.md) for `> 8192`
+device limits and fallback rules). Selection, short-row copy/fill, sorting,
+offset, and the NaN guard all run in the MUSA C++/`.mu` extension; no TileLang
+or PyTorch TopK fallback is used for those native calls.
 
 Public-API correctness for representative shape/dtype combinations is covered by
 [`tests/test_musa_backend.py`](tests/test_musa_backend.py); the benchmark entry

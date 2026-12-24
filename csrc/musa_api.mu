@@ -40,7 +40,13 @@ void topk(
               "input width must be in [1, 2^23)");
   TORCH_CHECK(!begin.has_value(), "begin is not supported");
   TORCH_CHECK(topk > 0 && topk <= kMaxTopK,
-              "topk must be in [1, 8192]");
+              "topk must be in [1, 16384]");
+  TORCH_CHECK(
+      topk_native_supported(topk, input.size(1), return_value, sorted_value,
+                            sorted_index,
+                            is_mp31_device(input.device().index())),
+      "topk > 8192 only supports unsorted or MP31 (3, 1) indices-only "
+      "sorted_index with width <= 262144");
   TORCH_CHECK(!sorted_value || (return_value && !sorted_index),
               "sorted_value requires return_value and excludes sorted_index");
   TORCH_CHECK(!sorted_value || input.scalar_type() == at::kFloat,
@@ -91,16 +97,19 @@ void topk(
     }
   }
 
-  bool sorted_in_kernel = false;
+  int kernel_sort = kKernelSortNone;
   if (input.scalar_type() == at::kFloat) {
-    sorted_in_kernel = launch_topk_fp32(
+    kernel_sort = launch_topk_fp32(
         input, output, values, end, idx_oob_fill_value, value_oob_fill_value,
-        abort_when_nan_found, sorted_value);
+        abort_when_nan_found, sorted_value, sorted_index);
   } else {
     launch_topk_bf16(input, output, values, end, idx_oob_fill_value,
                      value_oob_fill_value, abort_when_nan_found);
   }
-  if ((sorted_value || sorted_index) && !sorted_in_kernel) {
+  const bool need_sort =
+      (sorted_value && kernel_sort != kKernelSortByValue) ||
+      (sorted_index && kernel_sort != kKernelSortByIndex);
+  if (need_sort) {
     launch_sort_output(output, values, end, input.size(1), sorted_value);
   }
   if (output_idx_offset.has_value()) {
