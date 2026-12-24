@@ -15,7 +15,9 @@
 
 namespace {
 
-constexpr int kMaxTopK = 4096;
+constexpr int kMaxTopK = 8192;
+constexpr int kSortOutputSmallCap = 4096;
+constexpr int kSortOutputLargeCap = 8192;
 constexpr int kRadix = 256;
 constexpr int kNanSentinel = 0x3F3F3F3F;
 constexpr int kSampleFallbackSentinel = -1;
@@ -3281,8 +3283,8 @@ __global__ void sort_output_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     ValueT* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, int full_length, int topk) {
-  __shared__ OutIndexT shared_indices[kMaxTopK];
-  __shared__ ValueT shared_values[kCarryValue ? kMaxTopK : 1];
+  __shared__ OutIndexT shared_indices[kSortOutputSmallCap];
+  __shared__ ValueT shared_values[kCarryValue ? kSortOutputSmallCap : 1];
 
   const int row_index = static_cast<int>(blockIdx.x);
   int valid_count = end_ptr ? end_ptr[row_index] : full_length;
@@ -3357,6 +3359,222 @@ __global__ void sort_output_kernel(
     row[position] = shared_indices[position];
     if constexpr (kCarryValue)
       row_values[position] = shared_values[position];
+  }
+}
+
+template <typename OutIndexT>
+__global__ void radix_sort_large_index_output_kernel(
+    OutIndexT* __restrict__ output, int64_t output_stride,
+    const int* __restrict__ end_ptr, int full_length, int topk) {
+  using BlockRadixSort = cub::BlockRadixSort<uint32_t, 1024, 8>;
+  __shared__ typename BlockRadixSort::TempStorage sort_storage;
+
+  const int row_index = static_cast<int>(blockIdx.x);
+  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
+  if (valid_count > topk) valid_count = topk;
+  if (valid_count <= 1) return;
+  OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
+  if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
+
+  const int end_bit = full_length < (1 << 16)
+                          ? 16
+                          : (full_length < (1 << 20) ? 20 : 23);
+  const uint32_t sentinel = (1u << end_bit) - 1u;
+  uint32_t items[8];
+#pragma unroll
+  for (int item = 0; item < 8; ++item) {
+    const int position = static_cast<int>(threadIdx.x) * 8 + item;
+    items[item] = position < valid_count
+                      ? static_cast<uint32_t>(row[position])
+                      : sentinel;
+  }
+  BlockRadixSort(sort_storage).Sort(items, 0, end_bit);
+#pragma unroll
+  for (int item = 0; item < 8; ++item) {
+    const int position = static_cast<int>(threadIdx.x) * 8 + item;
+    if (position < valid_count)
+      row[position] = static_cast<OutIndexT>(items[item]);
+  }
+}
+
+template <typename OutIndexT, typename ValueT, bool kCarryValue>
+__global__ void sort_output_large_index_kernel(
+    OutIndexT* __restrict__ output, int64_t output_stride,
+    ValueT* __restrict__ values, int64_t value_stride,
+    const int* __restrict__ end_ptr, int full_length, int topk) {
+  // Indices are < 2^23 so int32 fits; 4B values reuse primary SMEM after sort
+  // via uint16 orig_pos to keep total SMEM <= 48 KB on MP31.
+  constexpr bool kUsePosGather = kCarryValue && (sizeof(ValueT) > 2);
+  constexpr bool kDirectCarryValue = kCarryValue && !kUsePosGather;
+  using GatherValueT = std::conditional_t<kUsePosGather, ValueT, int32_t>;
+  __shared__ union {
+    int32_t indices[kSortOutputLargeCap];
+    GatherValueT gathered_values[kUsePosGather ? kSortOutputLargeCap : 1];
+  } shared_primary;
+  __shared__ ValueT shared_values[kDirectCarryValue ? kSortOutputLargeCap : 1];
+  __shared__ uint16_t shared_orig_pos[kUsePosGather ? kSortOutputLargeCap : 1];
+
+  const int row_index = static_cast<int>(blockIdx.x);
+  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
+  if (valid_count > topk) valid_count = topk;
+  if (valid_count <= 1) return;
+  OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
+  if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
+  ValueT* row_values =
+      kCarryValue ? values + static_cast<int64_t>(row_index) * value_stride
+                  : nullptr;
+
+  int sort_width = 1;
+  while (sort_width < valid_count) sort_width <<= 1;
+  for (int position = static_cast<int>(threadIdx.x); position < sort_width;
+       position += static_cast<int>(blockDim.x)) {
+    if (position < valid_count) {
+      shared_primary.indices[position] = static_cast<int32_t>(row[position]);
+      if constexpr (kDirectCarryValue)
+        shared_values[position] = row_values[position];
+      else if constexpr (kUsePosGather)
+        shared_orig_pos[position] = static_cast<uint16_t>(position);
+    } else {
+      shared_primary.indices[position] = std::numeric_limits<int32_t>::max();
+      if constexpr (kDirectCarryValue)
+        shared_values[position] = ValueT{};
+      else if constexpr (kUsePosGather)
+        shared_orig_pos[position] = 0xFFFFu;
+    }
+  }
+  __syncthreads();
+
+  for (int sequence = 2; sequence <= sort_width; sequence <<= 1) {
+    for (int distance = sequence >> 1; distance > 0; distance >>= 1) {
+      for (int position = static_cast<int>(threadIdx.x);
+           position < sort_width;
+           position += static_cast<int>(blockDim.x)) {
+        const int partner = position ^ distance;
+        if (partner <= position) continue;
+        const bool ascending = (position & sequence) == 0;
+        const int32_t left = shared_primary.indices[position];
+        const int32_t right = shared_primary.indices[partner];
+        if ((ascending && left > right) || (!ascending && left < right)) {
+          shared_primary.indices[position] = right;
+          shared_primary.indices[partner] = left;
+          if constexpr (kDirectCarryValue) {
+            const ValueT value = shared_values[position];
+            shared_values[position] = shared_values[partner];
+            shared_values[partner] = value;
+          } else if constexpr (kUsePosGather) {
+            const uint16_t orig = shared_orig_pos[position];
+            shared_orig_pos[position] = shared_orig_pos[partner];
+            shared_orig_pos[partner] = orig;
+          }
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+       position += static_cast<int>(blockDim.x)) {
+    row[position] = static_cast<OutIndexT>(shared_primary.indices[position]);
+    if constexpr (kDirectCarryValue)
+      row_values[position] = shared_values[position];
+  }
+  if constexpr (kUsePosGather) {
+    __syncthreads();
+    for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+         position += static_cast<int>(blockDim.x)) {
+      shared_primary.gathered_values[position] =
+          row_values[shared_orig_pos[position]];
+    }
+    __syncthreads();
+    for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+         position += static_cast<int>(blockDim.x)) {
+      row_values[position] = shared_primary.gathered_values[position];
+    }
+  }
+}
+
+template <typename OutIndexT>
+__global__ void sort_output_large_value_kernel(
+    OutIndexT* __restrict__ output, int64_t output_stride,
+    float* __restrict__ values, int64_t value_stride,
+    const int* __restrict__ end_ptr, int full_length, int topk) {
+  __shared__ union {
+    uint32_t keys[kSortOutputLargeCap];
+    int32_t indices[kSortOutputLargeCap];
+  } shared_primary;
+  __shared__ uint16_t shared_orig_pos[kSortOutputLargeCap];
+
+  const int row_index = static_cast<int>(blockIdx.x);
+  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
+  if (valid_count > topk) valid_count = topk;
+  if (valid_count <= 1) return;
+  OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
+  if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
+  float* row_values = values + static_cast<int64_t>(row_index) * value_stride;
+
+  int sort_width = 1;
+  while (sort_width < valid_count) sort_width <<= 1;
+  for (int position = static_cast<int>(threadIdx.x); position < sort_width;
+       position += static_cast<int>(blockDim.x)) {
+    if (position < valid_count) {
+      shared_primary.keys[position] = ordered_key(row_values[position]);
+      shared_orig_pos[position] = static_cast<uint16_t>(position);
+    } else {
+      shared_primary.keys[position] = 0u;
+      shared_orig_pos[position] = 0xFFFFu;
+    }
+  }
+  __syncthreads();
+
+  for (int sequence = 2; sequence <= sort_width; sequence <<= 1) {
+    for (int distance = sequence >> 1; distance > 0; distance >>= 1) {
+      for (int position = static_cast<int>(threadIdx.x);
+           position < sort_width;
+           position += static_cast<int>(blockDim.x)) {
+        const int partner = position ^ distance;
+        if (partner <= position) continue;
+        const bool descending = (position & sequence) == 0;
+        const uint32_t left_key = shared_primary.keys[position];
+        const uint32_t right_key = shared_primary.keys[partner];
+        const uint16_t left_pos = shared_orig_pos[position];
+        const uint16_t right_pos = shared_orig_pos[partner];
+        const bool left_valid = left_pos != 0xFFFFu;
+        const bool right_valid = right_pos != 0xFFFFu;
+        const bool left_lt_right =
+            (!left_valid && right_valid) ||
+            (left_valid == right_valid &&
+             (left_key < right_key ||
+              (left_key == right_key && left_pos > right_pos)));
+        const bool left_gt_right =
+            (left_valid && !right_valid) ||
+            (left_valid == right_valid &&
+             (left_key > right_key ||
+              (left_key == right_key && left_pos < right_pos)));
+        if ((descending && left_lt_right) || (!descending && left_gt_right)) {
+          shared_primary.keys[position] = right_key;
+          shared_primary.keys[partner] = left_key;
+          shared_orig_pos[position] = right_pos;
+          shared_orig_pos[partner] = left_pos;
+        }
+      }
+      __syncthreads();
+    }
+  }
+
+  for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+       position += static_cast<int>(blockDim.x)) {
+    row_values[position] = value_from_ordered_key(shared_primary.keys[position]);
+  }
+  __syncthreads();
+  for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+       position += static_cast<int>(blockDim.x)) {
+    shared_primary.indices[position] =
+        static_cast<int32_t>(row[shared_orig_pos[position]]);
+  }
+  __syncthreads();
+  for (int position = static_cast<int>(threadIdx.x); position < valid_count;
+       position += static_cast<int>(blockDim.x)) {
+    row[position] = static_cast<OutIndexT>(shared_primary.indices[position]);
   }
 }
 
@@ -3725,7 +3943,13 @@ void launch_sort_output_typed(
   const int64_t output_stride = output.stride(0);
   const int sort_threads = topk > 1024 ? 1024 : (topk > 512 ? 512 : 256);
   if (sort_by_value) {
-    if (topk > 2048)
+    if (topk > 4096)
+      sort_output_large_value_kernel<OutIndexT>
+          <<<rows, 1024, 0, stream>>>(
+              output.data_ptr<OutIndexT>(), output_stride,
+              output_value->data_ptr<float>(), output_value->stride(0),
+              end_ptr, full_length, topk);
+    else if (topk > 2048)
       radix_sort_packed_value_output_kernel<OutIndexT, 1024, 4>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
@@ -3743,6 +3967,25 @@ void launch_sort_output_typed(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0),
               end_ptr, full_length, topk);
+  } else if (topk > 4096) {
+    if (!output_value.has_value()) {
+      radix_sort_large_index_output_kernel<OutIndexT>
+          <<<rows, 1024, 0, stream>>>(
+              output.data_ptr<OutIndexT>(), output_stride, end_ptr, full_length,
+              topk);
+    } else if (output_value->scalar_type() == at::kFloat) {
+      sort_output_large_index_kernel<OutIndexT, float, true>
+          <<<rows, 1024, 0, stream>>>(
+              output.data_ptr<OutIndexT>(), output_stride,
+              output_value->data_ptr<float>(), output_value->stride(0), end_ptr,
+              full_length, topk);
+    } else {
+      sort_output_large_index_kernel<OutIndexT, __mt_bfloat16, true>
+          <<<rows, 1024, 0, stream>>>(
+              output.data_ptr<OutIndexT>(), output_stride,
+              reinterpret_cast<__mt_bfloat16*>(output_value->data_ptr()),
+              output_value->stride(0), end_ptr, full_length, topk);
+    }
   } else if (!output_value.has_value()) {
     sort_output_kernel<OutIndexT, int, false, false>
         <<<rows, sort_threads, 0, stream>>>(
@@ -3957,7 +4200,7 @@ void launch_topk_bf16(
               "end must be contiguous int32 [batch]");
   TORCH_CHECK(output.size(0) == input.size(0) && topk > 0 &&
                   topk <= kMaxTopK,
-              "output must have shape [batch, topk], topk in [1, 4096]");
+              "output must have shape [batch, topk], topk in [1, 8192]");
   TORCH_CHECK(input.size(1) > 0 && input.size(1) < (1 << 23),
               "width must be in (0, 2^23)");
 
@@ -4061,7 +4304,7 @@ void launch_topk_bf16_multi(const at::Tensor& input, at::Tensor& output,
               "output_value must be BF16 [batch, topk] with contiguous last dim");
   TORCH_CHECK(output.size(0) == input.size(0) && topk > 0 &&
                   topk <= kMaxTopK,
-              "output must have shape [batch, topk], topk in [1, 4096]");
+              "output must have shape [batch, topk], topk in [1, 8192]");
   TORCH_CHECK(input.size(1) > topk && input.size(1) < (1 << 23),
               "width must be in (topk, 2^23)");
   TORCH_CHECK(parts64 > 1 && parts64 <= 64, "parts must be in [2, 64]");
@@ -5749,6 +5992,36 @@ pybind11::dict fp32_kernel_attrs() {
   return d;
 }
 
+pybind11::dict sort_large_kernel_attrs() {
+  auto pack = [](const void* fn) {
+    musaFuncAttributes a{};
+    (void)musaFuncGetAttributes(&a, fn);
+    pybind11::dict d;
+    d["numRegs"] = a.numRegs;
+    d["localBytes"] = static_cast<int64_t>(a.localSizeBytes);
+    d["sharedBytes"] = static_cast<int64_t>(a.sharedSizeBytes);
+    return d;
+  };
+  pybind11::dict out;
+  out["idx_i32_none"] = pack(reinterpret_cast<const void*>(
+      &radix_sort_large_index_output_kernel<int32_t>));
+  out["idx_i64_none"] = pack(reinterpret_cast<const void*>(
+      &radix_sort_large_index_output_kernel<int64_t>));
+  out["idx_i32_bf16"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_index_kernel<int32_t, __mt_bfloat16, true>));
+  out["idx_i64_bf16"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_index_kernel<int64_t, __mt_bfloat16, true>));
+  out["idx_i32_fp32"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_index_kernel<int32_t, float, true>));
+  out["idx_i64_fp32"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_index_kernel<int64_t, float, true>));
+  out["val_i32_fp32"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_value_kernel<int32_t>));
+  out["val_i64_fp32"] = pack(reinterpret_cast<const void*>(
+      &sort_output_large_value_kernel<int64_t>));
+  return out;
+}
+
 int64_t persist_scratch_ints(int64_t rows) {
   return rows * (2 * kRadix) + 2 * rows + rows + 8;
 }
@@ -5877,5 +6150,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
              "Max simultaneously resident CTAs for the FP32 persistent kernel");
   module.def("fp32_persist_kernel_attrs", &fp32_persist_kernel_attrs,
              "resources of the fp32 persistent selector");
+  module.def("sort_large_kernel_attrs", &sort_large_kernel_attrs,
+             "resources of the topk > 4096 sort epilogue kernels");
 }
 #endif

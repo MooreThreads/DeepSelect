@@ -1979,6 +1979,198 @@ def _run_zero_batch_cases() -> None:
     )
 
 
+def _run_topk_8192_extension_cases() -> None:
+    # Verify MP31 SMEM <= 48 KB and zero local-memory spill for all topk > 4096 sort kernels.
+    attrs = musa_cpp._module().sort_large_kernel_attrs()
+    for name, info in attrs.items():
+        assert info["localBytes"] == 0, f"{name} spilled {info['localBytes']} B"
+        assert info["sharedBytes"] <= 49152, (
+            f"{name} SMEM {info['sharedBytes']} B exceeds 48 KB budget"
+        )
+
+    # Reject topk > 8192 cleanly.
+    probe = torch.randn(1, 16384, dtype=torch.float32, device="musa")
+    _assert_raises_runtime_error(
+        lambda: deep_select.topk(probe, 8193, return_value=False)
+    )
+
+    def _verify_exact_vs_cpu_fp32(
+        x: torch.Tensor,
+        topk: int,
+        *,
+        indices_type: torch.dtype,
+        sorted_index: bool,
+        sorted_value: bool,
+        return_value: bool,
+        end: torch.Tensor | None = None,
+    ) -> None:
+        vals, idxs = deep_select.topk(
+            x,
+            topk,
+            sorted=sorted_value,
+            end=end,
+            indices_type=indices_type,
+            sorted_index=sorted_index,
+            idx_oob_fill_value=-1,
+            value_oob_fill_value=float("-inf"),
+            return_value=return_value,
+            abort_when_nan_found=False,
+        )
+        x_cpu = x.detach().cpu().float()
+        idx_cpu = idxs.detach().cpu().to(torch.int64)
+        val_cpu = vals.detach().cpu().float() if return_value else None
+        end_list = (
+            end.detach().cpu().tolist()
+            if end is not None
+            else [x.shape[1]] * x.shape[0]
+        )
+        for row_i, valid_len in enumerate(end_list):
+            sel_n = min(valid_len, topk)
+            got_idx = idx_cpu[row_i, :sel_n]
+            if sel_n < topk:
+                assert torch.all(idx_cpu[row_i, sel_n:] == -1).item()
+                if val_cpu is not None:
+                    assert torch.all(
+                        val_cpu[row_i, sel_n:] == float("-inf")
+                    ).item()
+            if sel_n == 0:
+                continue
+            assert torch.all((got_idx >= 0) & (got_idx < valid_len)).item()
+            assert torch.unique(got_idx).numel() == sel_n
+            if sorted_index and sel_n > 1:
+                assert torch.all(got_idx[1:] > got_idx[:-1]).item()
+            got_vals = x_cpu[row_i, got_idx]
+            ref_vals = torch.topk(
+                x_cpu[row_i, :valid_len], sel_n, largest=True, sorted=True
+            ).values
+            torch.testing.assert_close(
+                torch.sort(got_vals, descending=True).values,
+                ref_vals,
+                rtol=0,
+                atol=0,
+            )
+            if sorted_value and sel_n > 1:
+                assert torch.all(got_vals[:-1] >= got_vals[1:]).item()
+            if val_cpu is not None:
+                torch.testing.assert_close(
+                    val_cpu[row_i, :sel_n], got_vals, rtol=0, atol=0
+                )
+
+    # Exact parity across k in (2048, 2176, 4096, 8192), bf16/fp32, int32/int64,
+    # sorted_index/sorted_value, varlen end (including L <= k and L == 0), ties, 128K width.
+    for dtype in (torch.bfloat16, torch.float32):
+        for indices_type in (torch.int32, torch.int64):
+            x_16k = torch.randn(4, 16384, dtype=dtype, device="musa")
+            var_end = torch.tensor(
+                [0, 1024, 6000, 16384], dtype=torch.int32, device="musa"
+            )
+            for topk in (2048, 2176, 4096, 8192):
+                for return_value in (False, True):
+                    _verify_exact_vs_cpu_fp32(
+                        x_16k,
+                        topk,
+                        indices_type=indices_type,
+                        sorted_index=True,
+                        sorted_value=False,
+                        return_value=return_value,
+                        end=var_end,
+                    )
+                if dtype == torch.float32:
+                    _verify_exact_vs_cpu_fp32(
+                        x_16k,
+                        topk,
+                        indices_type=indices_type,
+                        sorted_index=False,
+                        sorted_value=True,
+                        return_value=True,
+                        end=var_end,
+                    )
+
+            # Heavy ties (only 4 distinct levels across 32K) + 128K wide row.
+            ties = torch.randint(0, 4, (2, 32768), device="musa").to(dtype)
+            _verify_exact_vs_cpu_fp32(
+                ties,
+                8192,
+                indices_type=indices_type,
+                sorted_index=True,
+                sorted_value=False,
+                return_value=True,
+            )
+            if dtype == torch.float32:
+                _verify_exact_vs_cpu_fp32(
+                    ties,
+                    8192,
+                    indices_type=indices_type,
+                    sorted_index=False,
+                    sorted_value=True,
+                    return_value=True,
+                )
+
+            wide_128k = torch.randn(2, 131072, dtype=dtype, device="musa")
+            _verify_exact_vs_cpu_fp32(
+                wide_128k,
+                8192,
+                indices_type=indices_type,
+                sorted_index=True,
+                sorted_value=False,
+                return_value=False,
+            )
+            # L <= k full-row boundary without end.
+            short_row = torch.randn(2, 4096, dtype=dtype, device="musa")
+            _verify_exact_vs_cpu_fp32(
+                short_row,
+                8192,
+                indices_type=indices_type,
+                sorted_index=True,
+                sorted_value=False,
+                return_value=True,
+            )
+
+    # MUSAGraph capture/replay with fresh mutated input & varlen end at k=8192.
+    g_in = torch.randn(2, 32768, dtype=torch.float32, device="musa")
+    g_end = torch.tensor([16000, 32000], dtype=torch.int32, device="musa")
+    g_out = torch.empty(2, 8192, dtype=torch.int32, device="musa")
+
+    def _run_graph_8192() -> None:
+        deep_select.topk(
+            g_in,
+            8192,
+            end=g_end,
+            indices_type=torch.int32,
+            sorted_index=True,
+            output_idx=g_out,
+            idx_oob_fill_value=-1,
+            return_value=False,
+            abort_when_nan_found=False,
+        )
+
+    capture_stream = torch.musa.Stream()
+    with torch.musa.stream(capture_stream):
+        _run_graph_8192()
+    capture_stream.synchronize()
+    graph = torch.musa.MUSAGraph()
+    with torch.musa.graph(graph, stream=capture_stream):
+        _run_graph_8192()
+
+    # Mutate inputs and verify replay matches eager bit-for-bit.
+    g_in.copy_(torch.randn(2, 32768, dtype=torch.float32, device="musa"))
+    g_end.copy_(torch.tensor([5000, 24000], dtype=torch.int32, device="musa"))
+    graph.replay()
+    torch.musa.synchronize()
+    graph_out = g_out.clone()
+    _, eager_out = deep_select.topk(
+        g_in,
+        8192,
+        end=g_end,
+        indices_type=torch.int32,
+        sorted_index=True,
+        idx_oob_fill_value=-1,
+        return_value=False,
+        abort_when_nan_found=False,
+    )
+    assert torch.equal(graph_out, eager_out)
+
+
 def main() -> None:
     torch.set_default_device("musa")
     assert deep_select.get_stride_requirement() == (32, 32)
@@ -2000,6 +2192,7 @@ def main() -> None:
     _run_native_shortcut_cases()
     _run_output_and_dispatch_cases()
     _run_boundary_shapes()
+    _run_topk_8192_extension_cases()
     _run_graph_case()
     _run_multi_stream_case()
     _run_kernelkit_profile_case()

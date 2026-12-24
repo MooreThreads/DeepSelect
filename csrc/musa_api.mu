@@ -39,8 +39,8 @@ void topk(
   TORCH_CHECK(input.size(1) > 0 && input.size(1) < (1 << 23),
               "input width must be in [1, 2^23)");
   TORCH_CHECK(!begin.has_value(), "begin is not supported");
-  TORCH_CHECK(topk > 0 && topk <= 4096,
-              "topk must be in [1, 4096]");
+  TORCH_CHECK(topk > 0 && topk <= kMaxTopK,
+              "topk must be in [1, 8192]");
   TORCH_CHECK(!sorted_value || (return_value && !sorted_index),
               "sorted_value requires return_value and excludes sorted_index");
   TORCH_CHECK(!sorted_value || input.scalar_type() == at::kFloat,

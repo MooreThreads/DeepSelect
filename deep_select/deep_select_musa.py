@@ -285,8 +285,8 @@ def topk(
     batch_size, vocab_size = input.shape
     if not (isinstance(topk, int) and topk > 0):
         raise RuntimeError("topk must > 0")
-    if topk > 4096:
-        raise RuntimeError("topk must be <= 4096")
+    if topk > 8192:
+        raise RuntimeError("topk must be <= 8192")
     if vocab_size <= 0:
         raise RuntimeError("vocab_size must be > 0")
     if vocab_size >= _MAX_VOCAB_SIZE:
