@@ -133,7 +133,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
 
-    suites = ("short", "wide") if args.suite == "all" else (args.suite,)
+    suites = ("short", "wide", "large") if args.suite == "all" else (args.suite,)
     report = {
         "device": torch.musa.get_device_name(0),
         "torch": torch.__version__,
