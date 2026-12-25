@@ -23,7 +23,6 @@ _INPUT_ALIGNMENT_BYTES = 32
 _OUTPUT_ALIGNMENT_BYTES = 32
 _MAX_TOPK = 16384
 _LARGE_SORT_MAX_TOPK = 8192
-_BITSET_MAX_WIDTH = 262144
 _MAX_VOCAB_SIZE = 1 << 23
 _NAN_SENTINEL = 0x3F3F3F3F
 _EPILOGUE = os.environ.get("DEEP_SELECT_MUSA_EPILOGUE", "fused")
@@ -80,19 +79,15 @@ def _can_use_fast_path(
     ):
         return False
     if topk > _LARGE_SORT_MAX_TOPK:
-        if sorted_value:
-            return False
-        if sorted_index and (
-            return_value
-            or input.shape[1] > _BITSET_MAX_WIDTH
-            or musa_cpp._device_capability(
-                input.device.index
-                if input.device.index is not None
-                else torch.musa.current_device()
-            )
-            != (3, 1)
-        ):
-            return False
+        return musa_cpp.topk_native_supported(
+            topk,
+            input.shape[1],
+            return_value,
+            sorted_value,
+            sorted_index,
+            musa_cpp._device_capability(musa_cpp._device_index(input.device))
+            == (3, 1),
+        )
 
     return True
 

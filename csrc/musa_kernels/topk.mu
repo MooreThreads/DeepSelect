@@ -2090,21 +2090,29 @@ void topk_fp32_sample_survivor_kernel(
   }
 }
 
-template <int kThreads, int kCandidateCapacity, typename OutIndexT,
-          bool kParallelValuePrefix = false,
-          bool kSampleFallbackOnly = false,
-          bool kSortByValue = false>
-__global__ __launch_bounds__(
-    kThreads, kThreads >= 1024 ? 1 : (kThreads >= 512 ? 2 : 4))
-void topk_fp32_compact12_kernel(
+template <int kThreads, int kBitWords, int kChunk, typename OutIndexT>
+__device__ __forceinline__ void emit_bitset_sorted_indices_staged(
+    const uint32_t* __restrict__ s_bits, int* __restrict__ warp_totals,
+    uint32_t* __restrict__ s_out, OutIndexT* __restrict__ indices,
+    int num_words, int expected_count);
+
+template <int kThreads, int kCandidateCapacity, int kBitWords,
+          typename OutIndexT, bool kSortByValue, bool kSampleFallbackOnly,
+          bool kParallelValuePrefix>
+__device__ __forceinline__ void topk_fp32_compact12_impl(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
-    int topk, bool return_value) {
+    int topk, bool return_value, uint32_t* s_bits, int* warp_totals) {
   static_assert(!kParallelValuePrefix || kThreads >= kValueSortBuckets,
                 "parallel value prefix requires at least one thread per bucket");
+  static_assert(
+      kBitWords == 0 ||
+          (!kSortByValue && !kSampleFallbackOnly && !kParallelValuePrefix),
+      "fused bitset path requires indices-only unsorted-value mode");
   constexpr int kRadix12 = 4096;
+  constexpr bool kFusedBitset = (kBitWords > 0);
   __shared__ int histogram[kRadix12];
   __shared__ int candidate_indices[kCandidateCapacity];
   __shared__ int group_sums[256];
@@ -2130,16 +2138,18 @@ void topk_fp32_compact12_kernel(
   float* row_values =
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
   if constexpr (kSampleFallbackOnly) {
-    if (indices[0] !=
-        static_cast<OutIndexT>(kSampleFallbackSentinel))
-      return;
+    if (indices[0] != static_cast<OutIndexT>(kSampleFallbackSentinel)) return;
   }
   if (row_width <= topk) {
     for (int position = tid; position < topk; position += kThreads) {
-      if (position < row_width)
+      if constexpr (kFusedBitset) {
+        indices[position] = (position < row_width)
+                                ? static_cast<OutIndexT>(position)
+                                : idx_fill;
+      } else if (position < row_width) {
         store_topk_result(indices, row_values, return_value, position,
                           position, row[position]);
-      else {
+      } else {
         indices[position] = idx_fill;
         if (return_value) row_values[position] = value_fill;
       }
@@ -2159,10 +2169,14 @@ void topk_fp32_compact12_kernel(
     return;
   }
 
-  for (int bin = tid; bin < kRadix12; bin += kThreads)
-    histogram[bin] = 0;
+  const int num_words =
+      kFusedBitset ? ((static_cast<int>(row_width) + 31) >> 5) : 0;
+  for (int bin = tid; bin < kRadix12; bin += kThreads) histogram[bin] = 0;
+  if constexpr (kFusedBitset) {
+    for (int w = tid; w < num_words; w += kThreads) s_bits[w] = 0u;
+  }
   if (tid == 0) {
-    output_count = 0;
+    if constexpr (!kFusedBitset) output_count = 0;
     candidate_count = 0;
     threshold12 = threshold20 = threshold28 = threshold32 = 0;
     remain = topk;
@@ -2188,19 +2202,62 @@ void topk_fp32_compact12_kernel(
         histogram_fp32_top12(v3.values[item], histogram, &nan_count);
       }
     }
-    for (int64_t index = wide_width + tid; index < row_width;
-         index += kThreads)
+    for (int64_t index = wide_width + tid; index < row_width; index += kThreads)
       histogram_fp32_top12(row[index], histogram, &nan_count);
   } else {
     for (int64_t index = tid; index < row_width; index += kThreads)
       histogram_fp32_top12(row[index], histogram, &nan_count);
   }
   __syncthreads();
+  if (nan_count > 0) {
+    if (tid == 0) indices[0] = static_cast<OutIndexT>(kNanSentinel);
+    return;
+  }
+
   block_select_4096(histogram, topk, &threshold12, &remain, group_sums,
                     &group_threshold, &group_remain);
-  for (int bin = tid; bin < kRadix12; bin += kThreads)
-    histogram[bin] = 0;
+  for (int bin = tid; bin < kRadix12; bin += kThreads) histogram[bin] = 0;
   __syncthreads();
+
+  auto emit_strict = [&](int index, float value) {
+    if constexpr (kFusedBitset) {
+      atomicOr(&s_bits[index >> 5], 1u << (index & 31));
+    } else {
+      const int position = atomicAdd(&output_count, 1);
+      if (position < topk)
+        store_topk_result(indices, row_values, return_value, position, index,
+                          value);
+    }
+  };
+  auto emit_tie = [&](int index, float value) {
+    const int previous = atomicAdd(&remain, -1);
+    if (previous > 0) {
+      if constexpr (kFusedBitset) {
+        atomicOr(&s_bits[index >> 5], 1u << (index & 31));
+      } else {
+        store_topk_result(indices, row_values, return_value, topk - previous,
+                          index, value);
+      }
+    }
+  };
+  auto compact_scalar = [&](float value, int index) {
+    if constexpr (kFusedBitset) {
+      const uint32_t key = ordered_key(value);
+      const uint32_t prefix12 = key >> 20;
+      if (prefix12 > static_cast<uint32_t>(threshold12)) {
+        emit_strict(index, value);
+      } else if (prefix12 == static_cast<uint32_t>(threshold12)) {
+        atomicAdd(&histogram[(key >> 12) & 0xFFu], 1);
+        const int position = atomicAdd(&candidate_count, 1);
+        if (position < kCandidateCapacity) candidate_indices[position] = index;
+      }
+    } else {
+      compact_fp32_top12(
+          value, index, indices, row_values, return_value, topk,
+          static_cast<uint32_t>(threshold12), histogram, &output_count,
+          &candidate_count, candidate_indices, kCandidateCapacity);
+    }
+  };
 
   if (row_is_aligned) {
     for (int64_t index = static_cast<int64_t>(tid) * 16; index < wide_width;
@@ -2209,61 +2266,79 @@ void topk_fp32_compact12_kernel(
       const Floatx4 v1 = load_floatx4(row + index + 4);
       const Floatx4 v2 = load_floatx4(row + index + 8);
       const Floatx4 v3 = load_floatx4(row + index + 12);
+      if constexpr (kFusedBitset) {
+        const uint32_t p12 = static_cast<uint32_t>(threshold12);
+        uint32_t mask = 0u;
+        auto process_vec = [&](const Floatx4& v, int vec_offset) {
 #pragma unroll
-      for (int item = 0; item < 4; ++item) {
-        compact_fp32_top12(
-            v0.values[item], static_cast<int>(index) + item, indices,
-            row_values, return_value, topk,
-            static_cast<uint32_t>(threshold12), histogram, &output_count,
-            &candidate_count, candidate_indices, kCandidateCapacity);
-        compact_fp32_top12(
-            v1.values[item], static_cast<int>(index) + 4 + item, indices,
-            row_values, return_value, topk,
-            static_cast<uint32_t>(threshold12), histogram, &output_count,
-            &candidate_count, candidate_indices, kCandidateCapacity);
-        compact_fp32_top12(
-            v2.values[item], static_cast<int>(index) + 8 + item, indices,
-            row_values, return_value, topk,
-            static_cast<uint32_t>(threshold12), histogram, &output_count,
-            &candidate_count, candidate_indices, kCandidateCapacity);
-        compact_fp32_top12(
-            v3.values[item], static_cast<int>(index) + 12 + item, indices,
-            row_values, return_value, topk,
-            static_cast<uint32_t>(threshold12), histogram, &output_count,
-            &candidate_count, candidate_indices, kCandidateCapacity);
+          for (int item = 0; item < 4; ++item) {
+            const uint32_t key = ordered_key(v.values[item]);
+            const uint32_t prefix12 = key >> 20;
+            const int local_bit = vec_offset + item;
+            if (prefix12 > p12) {
+              mask |= (1u << local_bit);
+            } else if (prefix12 == p12) {
+              atomicAdd(&histogram[(key >> 12) & 0xFFu], 1);
+              const int position = atomicAdd(&candidate_count, 1);
+              if (position < kCandidateCapacity)
+                candidate_indices[position] = static_cast<int>(index) + local_bit;
+            }
+          }
+        };
+        process_vec(v0, 0);
+        process_vec(v1, 4);
+        process_vec(v2, 8);
+        process_vec(v3, 12);
+        if (mask != 0u) {
+          // index is 16-aligned so all 16 elements lie in a single uint32_t word (shift 0 or 16).
+          atomicOr(&s_bits[static_cast<int>(index) >> 5],
+                   mask << (static_cast<int>(index) & 16));
+        }
+      } else {
+#pragma unroll
+        for (int item = 0; item < 4; ++item) {
+          compact_fp32_top12(
+              v0.values[item], static_cast<int>(index) + item, indices,
+              row_values, return_value, topk,
+              static_cast<uint32_t>(threshold12), histogram, &output_count,
+              &candidate_count, candidate_indices, kCandidateCapacity);
+          compact_fp32_top12(
+              v1.values[item], static_cast<int>(index) + 4 + item, indices,
+              row_values, return_value, topk,
+              static_cast<uint32_t>(threshold12), histogram, &output_count,
+              &candidate_count, candidate_indices, kCandidateCapacity);
+          compact_fp32_top12(
+              v2.values[item], static_cast<int>(index) + 8 + item, indices,
+              row_values, return_value, topk,
+              static_cast<uint32_t>(threshold12), histogram, &output_count,
+              &candidate_count, candidate_indices, kCandidateCapacity);
+          compact_fp32_top12(
+              v3.values[item], static_cast<int>(index) + 12 + item, indices,
+              row_values, return_value, topk,
+              static_cast<uint32_t>(threshold12), histogram, &output_count,
+              &candidate_count, candidate_indices, kCandidateCapacity);
+        }
       }
     }
-    for (int64_t index = wide_width + tid; index < row_width;
-         index += kThreads)
-      compact_fp32_top12(
-          row[index], static_cast<int>(index), indices, row_values,
-          return_value, topk, static_cast<uint32_t>(threshold12), histogram,
-          &output_count, &candidate_count, candidate_indices,
-          kCandidateCapacity);
+    for (int64_t index = wide_width + tid; index < row_width; index += kThreads)
+      compact_scalar(row[index], static_cast<int>(index));
   } else {
     for (int64_t index = tid; index < row_width; index += kThreads)
-      compact_fp32_top12(
-          row[index], static_cast<int>(index), indices, row_values,
-          return_value, topk, static_cast<uint32_t>(threshold12), histogram,
-          &output_count, &candidate_count, candidate_indices,
-          kCandidateCapacity);
+      compact_scalar(row[index], static_cast<int>(index));
   }
   __syncthreads();
   warp_select(histogram, remain, &threshold20, &remain);
   __syncthreads();
 
   if (candidate_count <= kCandidateCapacity) {
-    for (int position = tid; position < candidate_count;
-         position += kThreads) {
+    // histogram[0..255] was already zeroed by warp_select(); [256..4095] is untouched since stage 1.
+    for (int position = tid; position < candidate_count; position += kThreads) {
       const int index = candidate_indices[position];
       const float value = row[index];
       const uint32_t key = ordered_key(value);
       const uint32_t byte20 = (key >> 12) & 0xFFu;
       if (byte20 > static_cast<uint32_t>(threshold20)) {
-        const int output_position = atomicAdd(&output_count, 1);
-        if (output_position < topk)
-          store_topk_result(indices, row_values, return_value,
-                            output_position, index, value);
+        emit_strict(index, value);
       } else if (byte20 == static_cast<uint32_t>(threshold20)) {
         atomicAdd(&histogram[key & 0xFFFu], 1);
       }
@@ -2272,31 +2347,20 @@ void topk_fp32_compact12_kernel(
     block_select_4096(histogram, remain, &threshold32, &remain, group_sums,
                       &group_threshold, &group_remain);
 
-    for (int position = tid; position < candidate_count;
-         position += kThreads) {
+    for (int position = tid; position < candidate_count; position += kThreads) {
       const int index = candidate_indices[position];
       const float value = row[index];
       const uint32_t key = ordered_key(value);
-      if (((key >> 12) & 0xFFu) !=
-          static_cast<uint32_t>(threshold20))
-        continue;
+      if (((key >> 12) & 0xFFu) != static_cast<uint32_t>(threshold20)) continue;
       const uint32_t low12 = key & 0xFFFu;
       if (low12 > static_cast<uint32_t>(threshold32)) {
-        const int output_position = atomicAdd(&output_count, 1);
-        if (output_position < topk)
-          store_topk_result(indices, row_values, return_value,
-                            output_position, index, value);
+        emit_strict(index, value);
       } else if (low12 == static_cast<uint32_t>(threshold32)) {
-        const int previous = atomicAdd(&remain, -1);
-        if (previous > 0)
-          store_topk_result(indices, row_values, return_value,
-                            topk - previous, index, value);
+        emit_tie(index, value);
       }
     }
-    __syncthreads();
-    if (tid == 0 && nan_count > 0)
-      indices[0] = static_cast<OutIndexT>(kNanSentinel);
   } else {
+    // histogram[0..255] was already zeroed by warp_select() before the preceding sync.
     const uint32_t pivot20 =
         (static_cast<uint32_t>(threshold12) << 8) |
         static_cast<uint32_t>(threshold20);
@@ -2306,10 +2370,7 @@ void topk_fp32_compact12_kernel(
       const uint32_t prefix20 = key >> 12;
       if (prefix20 > pivot20 &&
           (key >> 20) == static_cast<uint32_t>(threshold12)) {
-        const int position = atomicAdd(&output_count, 1);
-        if (position < topk)
-          store_topk_result(indices, row_values, return_value, position, index,
-                            value);
+        emit_strict(static_cast<int>(index), value);
       } else if (prefix20 == pivot20) {
         atomicAdd(&histogram[(key >> 4) & 0xFFu], 1);
       }
@@ -2324,10 +2385,7 @@ void topk_fp32_compact12_kernel(
       if ((key >> 12) != pivot20) continue;
       const uint32_t byte28 = (key >> 4) & 0xFFu;
       if (byte28 > static_cast<uint32_t>(threshold28)) {
-        const int position = atomicAdd(&output_count, 1);
-        if (position < topk)
-          store_topk_result(indices, row_values, return_value, position, index,
-                            value);
+        emit_strict(static_cast<int>(index), value);
       } else if (byte28 == static_cast<uint32_t>(threshold28)) {
         atomicAdd(&histogram[key & 0xFu], 1);
       }
@@ -2344,22 +2402,19 @@ void topk_fp32_compact12_kernel(
       if ((key >> 4) != pivot28) continue;
       const uint32_t low4 = key & 0xFu;
       if (low4 > static_cast<uint32_t>(threshold32)) {
-        const int position = atomicAdd(&output_count, 1);
-        if (position < topk)
-          store_topk_result(indices, row_values, return_value, position, index,
-                            value);
+        emit_strict(static_cast<int>(index), value);
       } else if (low4 == static_cast<uint32_t>(threshold32)) {
-        const int previous = atomicAdd(&remain, -1);
-        if (previous > 0)
-          store_topk_result(indices, row_values, return_value, topk - previous,
-                            index, value);
+        emit_tie(static_cast<int>(index), value);
       }
     }
-    __syncthreads();
-    if (tid == 0 && nan_count > 0)
-      indices[0] = static_cast<OutIndexT>(kNanSentinel);
   }
-  if constexpr (kSortByValue) {
+
+  if constexpr (kFusedBitset) {
+    __syncthreads();
+    emit_bitset_sorted_indices_staged<kThreads, kBitWords, kRadix12, OutIndexT>(
+        s_bits, warp_totals, reinterpret_cast<uint32_t*>(histogram), indices,
+        num_words, topk);
+  } else if constexpr (kSortByValue) {
     __syncthreads();
     const int valid = static_cast<int>(row_width < topk ? row_width : topk);
     if (valid > 1 && indices[0] != static_cast<OutIndexT>(kNanSentinel)) {
@@ -2371,6 +2426,25 @@ void topk_fp32_compact12_kernel(
             indices, row_values, valid, topk, histogram);
     }
   }
+}
+
+template <int kThreads, int kCandidateCapacity, typename OutIndexT,
+          bool kParallelValuePrefix = false,
+          bool kSampleFallbackOnly = false,
+          bool kSortByValue = false>
+__global__ __launch_bounds__(
+    kThreads, kThreads >= 1024 ? 1 : (kThreads >= 512 ? 2 : 4))
+void topk_fp32_compact12_kernel(
+    const float* __restrict__ input, OutIndexT* __restrict__ output,
+    int64_t width, int64_t input_stride, int64_t output_stride,
+    float* __restrict__ values, int64_t value_stride,
+    const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
+    int topk, bool return_value) {
+  topk_fp32_compact12_impl<kThreads, kCandidateCapacity, 0, OutIndexT,
+                           kSortByValue, kSampleFallbackOnly,
+                           kParallelValuePrefix>(
+      input, output, width, input_stride, output_stride, values, value_stride,
+      end_ptr, idx_fill, value_fill, topk, return_value, nullptr, nullptr);
 }
 
 template <int kThreads, int kCandidateCapacity, typename OutIndexT,
@@ -2567,228 +2641,12 @@ void topk_fp32_compact12_fused_sort_kernel(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, int topk) {
-  constexpr int kRadix12 = 4096;
-  __shared__ int histogram[kRadix12];
-  __shared__ int candidate_indices[kCandidateCapacity];
   alignas(16) __shared__ uint32_t s_bits[kBitWords];
-  __shared__ int group_sums[256];
   __shared__ int warp_totals[kThreads >> 5];
-  __shared__ int candidate_count;
-  __shared__ int threshold12;
-  __shared__ int threshold20;
-  __shared__ int threshold28;
-  __shared__ int threshold32;
-  __shared__ int remain;
-  __shared__ int nan_count;
-  __shared__ int group_threshold;
-  __shared__ int group_remain;
-
-  const int tid = static_cast<int>(threadIdx.x);
-  const int row_index = static_cast<int>(blockIdx.x);
-  const float* row = input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
-  OutIndexT* indices = output + static_cast<int64_t>(row_index) * output_stride;
-
-  if (row_width <= topk) {
-    for (int position = tid; position < topk; position += kThreads) {
-      indices[position] = (position < row_width)
-                              ? static_cast<OutIndexT>(position)
-                              : idx_fill;
-    }
-    return;
-  }
-
-  const int num_words = (static_cast<int>(row_width) + 31) >> 5;
-  for (int bin = tid; bin < kRadix12; bin += kThreads) histogram[bin] = 0;
-  for (int w = tid; w < num_words; w += kThreads) s_bits[w] = 0u;
-  if (tid == 0) {
-    candidate_count = 0;
-    threshold12 = threshold20 = threshold28 = threshold32 = 0;
-    remain = topk;
-    nan_count = 0;
-  }
-  __syncthreads();
-
-  const int64_t wide_width = row_width & ~int64_t{15};
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    for (int64_t index = static_cast<int64_t>(tid) * 16; index < wide_width;
-         index += static_cast<int64_t>(kThreads) * 16) {
-      const Floatx4 v0 = load_floatx4(row + index);
-      const Floatx4 v1 = load_floatx4(row + index + 4);
-      const Floatx4 v2 = load_floatx4(row + index + 8);
-      const Floatx4 v3 = load_floatx4(row + index + 12);
-#pragma unroll
-      for (int item = 0; item < 4; ++item) {
-        histogram_fp32_top12(v0.values[item], histogram, &nan_count);
-        histogram_fp32_top12(v1.values[item], histogram, &nan_count);
-        histogram_fp32_top12(v2.values[item], histogram, &nan_count);
-        histogram_fp32_top12(v3.values[item], histogram, &nan_count);
-      }
-    }
-    for (int64_t index = wide_width + tid; index < row_width; index += kThreads)
-      histogram_fp32_top12(row[index], histogram, &nan_count);
-  } else {
-    for (int64_t index = tid; index < row_width; index += kThreads)
-      histogram_fp32_top12(row[index], histogram, &nan_count);
-  }
-  __syncthreads();
-  if (nan_count > 0) {
-    if (tid == 0) indices[0] = static_cast<OutIndexT>(kNanSentinel);
-    return;
-  }
-
-  block_select_4096(histogram, topk, &threshold12, &remain, group_sums,
-                    &group_threshold, &group_remain);
-  for (int bin = tid; bin < kRadix12; bin += kThreads) histogram[bin] = 0;
-  __syncthreads();
-
-  auto compact_bitset = [&](float value, int index) {
-    const uint32_t key = ordered_key(value);
-    const uint32_t prefix12 = key >> 20;
-    if (prefix12 > static_cast<uint32_t>(threshold12)) {
-      atomicOr(&s_bits[index >> 5], 1u << (index & 31));
-    } else if (prefix12 == static_cast<uint32_t>(threshold12)) {
-      atomicAdd(&histogram[(key >> 12) & 0xFFu], 1);
-      const int position = atomicAdd(&candidate_count, 1);
-      if (position < kCandidateCapacity) candidate_indices[position] = index;
-    }
-  };
-
-  if (row_is_aligned) {
-    for (int64_t index = static_cast<int64_t>(tid) * 16; index < wide_width;
-         index += static_cast<int64_t>(kThreads) * 16) {
-      const Floatx4 v0 = load_floatx4(row + index);
-      const Floatx4 v1 = load_floatx4(row + index + 4);
-      const Floatx4 v2 = load_floatx4(row + index + 8);
-      const Floatx4 v3 = load_floatx4(row + index + 12);
-      const uint32_t p12 = static_cast<uint32_t>(threshold12);
-      uint32_t mask = 0u;
-      auto process_vec = [&](const Floatx4& v, int vec_offset) {
-#pragma unroll
-        for (int item = 0; item < 4; ++item) {
-          const uint32_t key = ordered_key(v.values[item]);
-          const uint32_t prefix12 = key >> 20;
-          const int local_bit = vec_offset + item;
-          if (prefix12 > p12) {
-            mask |= (1u << local_bit);
-          } else if (prefix12 == p12) {
-            atomicAdd(&histogram[(key >> 12) & 0xFFu], 1);
-            const int position = atomicAdd(&candidate_count, 1);
-            if (position < kCandidateCapacity)
-              candidate_indices[position] = static_cast<int>(index) + local_bit;
-          }
-        }
-      };
-      process_vec(v0, 0);
-      process_vec(v1, 4);
-      process_vec(v2, 8);
-      process_vec(v3, 12);
-      if (mask != 0u) {
-        // index is 16-aligned so all 16 elements lie in a single uint32_t word (shift 0 or 16).
-        atomicOr(&s_bits[static_cast<int>(index) >> 5],
-                 mask << (static_cast<int>(index) & 16));
-      }
-    }
-    for (int64_t index = wide_width + tid; index < row_width; index += kThreads)
-      compact_bitset(row[index], static_cast<int>(index));
-  } else {
-    for (int64_t index = tid; index < row_width; index += kThreads)
-      compact_bitset(row[index], static_cast<int>(index));
-  }
-  __syncthreads();
-  warp_select(histogram, remain, &threshold20, &remain);
-  __syncthreads();
-
-  if (candidate_count <= kCandidateCapacity) {
-    for (int bin = tid; bin < kRadix12; bin += kThreads) histogram[bin] = 0;
-    __syncthreads();
-    for (int position = tid; position < candidate_count; position += kThreads) {
-      const int index = candidate_indices[position];
-      const uint32_t key = ordered_key(row[index]);
-      const uint32_t byte20 = (key >> 12) & 0xFFu;
-      if (byte20 > static_cast<uint32_t>(threshold20)) {
-        atomicOr(&s_bits[index >> 5], 1u << (index & 31));
-      } else if (byte20 == static_cast<uint32_t>(threshold20)) {
-        atomicAdd(&histogram[key & 0xFFFu], 1);
-      }
-    }
-    __syncthreads();
-    block_select_4096(histogram, remain, &threshold32, &remain, group_sums,
-                      &group_threshold, &group_remain);
-
-    for (int position = tid; position < candidate_count; position += kThreads) {
-      const int index = candidate_indices[position];
-      const uint32_t key = ordered_key(row[index]);
-      if (((key >> 12) & 0xFFu) != static_cast<uint32_t>(threshold20)) continue;
-      const uint32_t low12 = key & 0xFFFu;
-      if (low12 > static_cast<uint32_t>(threshold32)) {
-        atomicOr(&s_bits[index >> 5], 1u << (index & 31));
-      } else if (low12 == static_cast<uint32_t>(threshold32)) {
-        const int previous = atomicAdd(&remain, -1);
-        if (previous > 0) atomicOr(&s_bits[index >> 5], 1u << (index & 31));
-      }
-    }
-  } else {
-    // histogram[0..255] was already zeroed by warp_select() before the preceding sync.
-    const uint32_t pivot20 =
-        (static_cast<uint32_t>(threshold12) << 8) |
-        static_cast<uint32_t>(threshold20);
-    for (int64_t index = tid; index < row_width; index += kThreads) {
-      const uint32_t key = ordered_key(row[index]);
-      const uint32_t prefix20 = key >> 12;
-      if (prefix20 > pivot20 &&
-          (key >> 20) == static_cast<uint32_t>(threshold12)) {
-        atomicOr(&s_bits[static_cast<int>(index) >> 5],
-                 1u << (static_cast<int>(index) & 31));
-      } else if (prefix20 == pivot20) {
-        atomicAdd(&histogram[(key >> 4) & 0xFFu], 1);
-      }
-    }
-    __syncthreads();
-    warp_select(histogram, remain, &threshold28, &remain);
-    __syncthreads();
-
-    for (int64_t index = tid; index < row_width; index += kThreads) {
-      const uint32_t key = ordered_key(row[index]);
-      if ((key >> 12) != pivot20) continue;
-      const uint32_t byte28 = (key >> 4) & 0xFFu;
-      if (byte28 > static_cast<uint32_t>(threshold28)) {
-        atomicOr(&s_bits[static_cast<int>(index) >> 5],
-                 1u << (static_cast<int>(index) & 31));
-      } else if (byte28 == static_cast<uint32_t>(threshold28)) {
-        atomicAdd(&histogram[key & 0xFu], 1);
-      }
-    }
-    __syncthreads();
-    warp_select(histogram, remain, &threshold32, &remain);
-    __syncthreads();
-
-    const uint32_t pivot28 =
-        (pivot20 << 8) | static_cast<uint32_t>(threshold28);
-    for (int64_t index = tid; index < row_width; index += kThreads) {
-      const uint32_t key = ordered_key(row[index]);
-      if ((key >> 4) != pivot28) continue;
-      const uint32_t low4 = key & 0xFu;
-      if (low4 > static_cast<uint32_t>(threshold32)) {
-        atomicOr(&s_bits[static_cast<int>(index) >> 5],
-                 1u << (static_cast<int>(index) & 31));
-      } else if (low4 == static_cast<uint32_t>(threshold32)) {
-        const int previous = atomicAdd(&remain, -1);
-        if (previous > 0)
-          atomicOr(&s_bits[static_cast<int>(index) >> 5],
-                   1u << (static_cast<int>(index) & 31));
-      }
-    }
-  }
-  __syncthreads();
-
-  emit_bitset_sorted_indices_staged<kThreads, kBitWords, kRadix12, OutIndexT>(
-      s_bits, warp_totals, reinterpret_cast<uint32_t*>(histogram), indices,
-      num_words, topk);
+  topk_fp32_compact12_impl<kThreads, kCandidateCapacity, kBitWords, OutIndexT,
+                           false, false, false>(
+      input, output, width, input_stride, output_stride, nullptr, 0, end_ptr,
+      idx_fill, 0.0f, topk, false, s_bits, warp_totals);
 }
 
 template <typename OutIndexT, typename First, typename... Rest>
@@ -6810,5 +6668,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
              "resources of the fp32 persistent selector");
   module.def("sort_large_kernel_attrs", &sort_large_kernel_attrs,
              "resources of the large sort epilogue and bitset selector kernels");
+  module.def("topk_native_supported", &topk_native_supported,
+             "whether native MUSA kernels support the given topk configuration",
+             pybind11::arg("topk"), pybind11::arg("width"),
+             pybind11::arg("return_value"), pybind11::arg("sorted_value"),
+             pybind11::arg("sorted_index"), pybind11::arg("is_mp31"));
 }
 #endif

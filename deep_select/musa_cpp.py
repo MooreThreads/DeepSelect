@@ -429,6 +429,21 @@ def launch_sort_output_fused(
     _module().sort_output_fused(output, output_value, end, offset, full_length)
 
 
+def topk_native_supported(
+    topk: int,
+    width: int,
+    return_value: bool,
+    sorted_value: bool,
+    sorted_index: bool,
+    is_mp31: bool,
+) -> bool:
+    return bool(
+        _module().topk_native_supported(
+            topk, width, return_value, sorted_value, sorted_index, is_mp31
+        )
+    )
+
+
 def launch_sort_output(
     output: torch.Tensor,
     output_value: torch.Tensor | None,

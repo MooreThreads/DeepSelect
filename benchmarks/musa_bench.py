@@ -14,24 +14,43 @@ import torch_musa
 import deep_select
 
 
+LARGE_SHAPES = (
+    (256, 65536, 2176),
+    (256, 65536, 4096),
+    (256, 32768, 8192),
+    (256, 65536, 8192),
+    (256, 131072, 8192),
+    (16, 262144, 8192),
+    (1, 262144, 8192),
+    (16, 65536, 12288),
+    (16, 200000, 16384),
+)
+
 CASES = {
     "short": ((1, 1024, 128), (1, 2048, 256), (1, 4096, 512),
               (2, 4096, 512), (6, 4096, 512)),
     "wide": ((1, 16384, 512), (1, 131072, 512), (2, 65536, 512),
              (6, 131072, 512), (1, 1048576, 1024)),
+    "large": tuple(
+        (dtype, *shape)
+        for dtype in (torch.float32, torch.bfloat16)
+        for shape in LARGE_SHAPES
+    ),
 }
 
 
 def run_case(rows: int, width: int, topk: int, warmup: int, iters: int,
-             profile: bool = False) -> dict:
+             profile: bool = False, *, dtype: torch.dtype = torch.bfloat16,
+             sorted_index: bool = False, check_large: bool = False) -> dict:
     torch.manual_seed(9000 + rows + width + topk)
-    cpu_input = torch.randn((rows, width), dtype=torch.bfloat16)
+    cpu_input = torch.randn((rows, width), dtype=dtype)
     musa_input = cpu_input.to("musa")
 
     def invoke():
         return deep_select.topk(
-            musa_input, topk, indices_type=torch.int32,
-            return_value=False, abort_when_nan_found=False,
+            musa_input, topk, sorted_index=sorted_index,
+            indices_type=torch.int32, return_value=False,
+            abort_when_nan_found=False,
         )
 
     for _ in range(warmup):
@@ -63,8 +82,16 @@ def run_case(rows: int, width: int, topk: int, warmup: int, iters: int,
         profiler.__exit__(None, None, None)
 
     event_times.sort()
-    selected = cpu_input.gather(1, indices.cpu().long())
-    reference = torch.topk(cpu_input, topk, dim=1, largest=True, sorted=False).values
+    indices_cpu = indices.cpu()
+    selected = cpu_input.gather(1, indices_cpu.long())
+    if check_large:
+        reference = torch.topk(
+            cpu_input.float(), topk, dim=1, largest=True, sorted=False
+        ).values
+    else:
+        reference = torch.topk(
+            cpu_input, topk, dim=1, largest=True, sorted=False
+        ).values
     value_diff = torch.sort(selected.float().flatten()).values.sub(
         torch.sort(reference.float().flatten()).values
     ).abs().max().item()
@@ -77,6 +104,17 @@ def run_case(rows: int, width: int, topk: int, warmup: int, iters: int,
         "max_sorted_value_diff": float(value_diff),
         "index_sum": int(indices.to(torch.int64).sum().item()),
     }
+    if check_large:
+        strict_asc = bool(
+            torch.all(indices_cpu[:, 1:] > indices_cpu[:, :-1]).item()
+        )
+        result["dtype"] = str(dtype).removeprefix("torch.")
+        result["strict_asc"] = strict_asc
+        if float(value_diff) != 0.0 or not strict_asc:
+            raise AssertionError(
+                f"large case {result['dtype']} {(rows, width, topk)} failed: "
+                f"max_sorted_value_diff={value_diff}, strict_asc={strict_asc}"
+            )
     if profiler is not None:
         result["musa_table"] = profiler.key_averages().table(
             sort_by="self_device_time_total", row_limit=20
@@ -86,7 +124,9 @@ def run_case(rows: int, width: int, topk: int, warmup: int, iters: int,
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("short", "wide", "all"), default="short")
+    parser.add_argument(
+        "--suite", choices=("short", "wide", "all", "large"), default="short"
+    )
     parser.add_argument("--warmup", type=int, default=50)
     parser.add_argument("--iters", type=int, default=300)
     parser.add_argument("--profile", action="store_true")
@@ -104,7 +144,14 @@ def main() -> None:
     }
     for suite in suites:
         for case in CASES[suite]:
-            result = run_case(*case, args.warmup, args.iters, args.profile)
+            if suite == "large":
+                dtype, rows, width, topk = case
+                result = run_case(
+                    rows, width, topk, args.warmup, args.iters, args.profile,
+                    dtype=dtype, sorted_index=True, check_large=True,
+                )
+            else:
+                result = run_case(*case, args.warmup, args.iters, args.profile)
             result["suite"] = suite
             report["results"].append(result)
     text = json.dumps(report, indent=2)

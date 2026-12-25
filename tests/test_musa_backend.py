@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from functools import partial
+import argparse
+import importlib
 import os
 import subprocess
 import sys
@@ -2332,9 +2334,42 @@ def _verify_large_topk_musagraph_case(width: int, topk: int) -> None:
     assert torch.equal(graph_out, eager_out)
 
 
+def _verify_topk_native_supported_table() -> None:
+    expected = (
+        # (topk, width, return_value, sorted_value, sorted_index, is_mp31, want)
+        (0, 65536, False, False, False, True, False),
+        (-1, 65536, False, False, False, True, False),
+        (16385, 65536, False, False, False, True, False),
+        (1, 65536, True, True, False, False, True),
+        (4096, 524288, True, False, True, False, True),
+        (8192, 524288, True, False, True, False, True),
+        (8192, 524288, True, True, False, True, True),
+        (8193, 262145, True, False, False, False, True),
+        (12288, 262144, False, False, False, False, True),
+        (16384, 262145, True, False, False, True, True),
+        (8193, 65536, True, True, False, True, False),
+        (16384, 65536, True, True, False, False, False),
+        (8193, 262144, False, False, True, True, True),
+        (12288, 262144, False, False, True, True, True),
+        (16384, 262144, False, False, True, True, True),
+        (8193, 262144, False, False, True, False, False),
+        (12288, 262144, False, False, True, False, False),
+        (16384, 262144, False, False, True, False, False),
+        (12288, 262145, False, False, True, True, False),
+        (16384, 262145, False, False, True, True, False),
+        (12288, 65536, True, False, True, True, False),
+        (16384, 65536, True, False, True, True, False),
+    )
+    for case in expected:
+        topk, width, rv, sv, si, is_mp31, want = case
+        got = musa_cpp.topk_native_supported(topk, width, rv, sv, si, is_mp31)
+        assert got is want, f"topk_native_supported{case[:-1]}={got}, want {want}"
+
+
 def _run_topk_large_extension_cases() -> None:
     _verify_large_kernel_attrs()
     _verify_large_bitset_dispatch_contract()
+    _verify_topk_native_supported_table()
 
     probe = torch.randn(1, 16384, dtype=torch.float32, device="musa")
     _assert_raises_runtime_error(
@@ -2682,8 +2717,217 @@ def _run_topk_large_extension_cases() -> None:
         _verify_large_topk_musagraph_case(200000, 16384)
 
 
+def _verify_aot_op_case(
+    name: str,
+    x: torch.Tensor,
+    topk: int,
+    *,
+    indices_type: torch.dtype = torch.int32,
+    sorted_index: bool = False,
+    sorted_value: bool = False,
+    return_value: bool = False,
+    end: torch.Tensor | None = None,
+    output_idx_offset: torch.Tensor | None = None,
+    idx_oob_fill_value: int = -1,
+    value_oob_fill_value: float = float("-inf"),
+    expect_error: bool = False,
+) -> None:
+    rows, width = x.shape
+    out_align = 32 // indices_type.itemsize
+    out_stride = (topk + out_align - 1) // out_align * out_align
+    out_idx = torch.full(
+        (rows, out_stride), -777, dtype=indices_type, device=x.device
+    )[:, :topk]
+    out_val = None
+    if return_value:
+        val_align = 32 // x.element_size()
+        val_stride = (topk + val_align - 1) // val_align * val_align
+        out_val = torch.full(
+            (rows, val_stride), -999.0, dtype=x.dtype, device=x.device
+        )[:, :topk]
+
+    def call() -> None:
+        torch.ops.deep_select.topk(
+            x,
+            topk,
+            None,
+            end,
+            sorted_value,
+            sorted_index,
+            out_val,
+            out_idx,
+            output_idx_offset,
+            idx_oob_fill_value,
+            value_oob_fill_value,
+            return_value,
+            False,
+        )
+
+    if expect_error:
+        _assert_raises_runtime_error(call)
+        return
+    call()
+    if rows == 0:
+        return
+
+    x_cpu = x.float().cpu()
+    idx_cpu = out_idx.cpu()
+    val_cpu = out_val.float().cpu() if out_val is not None else None
+    ends_cpu = (
+        end.cpu().tolist() if end is not None else [width] * rows
+    )
+    offsets_cpu = (
+        output_idx_offset.cpu().tolist()
+        if output_idx_offset is not None
+        else [0] * rows
+    )
+    for r in range(rows):
+        valid_len = max(0, min(int(ends_cpu[r]), width))
+        sel = min(valid_len, topk)
+        got_idx = idx_cpu[r, :sel].to(torch.int64)
+        oob_idx = idx_cpu[r, sel:]
+        if oob_idx.numel() > 0:
+            assert torch.all(oob_idx == idx_oob_fill_value).item(), (
+                f"{name} row {r}: OOB index fill mismatch"
+            )
+        if sel == 0:
+            continue
+        raw_idx = got_idx - offsets_cpu[r]
+        assert int(raw_idx.min().item()) >= 0 and int(raw_idx.max().item()) < valid_len, (
+            f"{name} row {r}: index out of [0, {valid_len})"
+        )
+        sorted_raw = torch.sort(raw_idx).values
+        assert torch.all(sorted_raw[1:] > sorted_raw[:-1]).item(), (
+            f"{name} row {r}: duplicate indices"
+        )
+        if sorted_index:
+            assert torch.all(raw_idx[1:] > raw_idx[:-1]).item(), (
+                f"{name} row {r}: indices not strictly ascending"
+            )
+        ref_vals = torch.topk(x_cpu[r, :valid_len], sel, sorted=True).values
+        got_from_x = torch.sort(x_cpu[r, raw_idx], descending=True).values
+        torch.testing.assert_close(got_from_x, ref_vals, rtol=0, atol=0)
+        if val_cpu is not None:
+            got_vals = torch.sort(val_cpu[r, :sel], descending=True).values
+            torch.testing.assert_close(got_vals, ref_vals, rtol=0, atol=0)
+            oob_val = val_cpu[r, sel:]
+            if oob_val.numel() > 0:
+                assert torch.all(oob_val == value_oob_fill_value).item(), (
+                    f"{name} row {r}: OOB value fill mismatch"
+                )
+
+
+def _run_aot_op_smoke_cases(*, require_op: bool = False) -> None:
+    try:
+        # Load the AOT extension explicitly without triggering JIT fallback so
+        # TORCH_LIBRARY registration runs under --aot-only.
+        importlib.import_module("deep_select.deep_select_musa_cpp")
+    except ImportError:
+        pass
+    if not (
+        hasattr(torch.ops, "deep_select")
+        and hasattr(torch.ops.deep_select, "topk")
+    ):
+        if require_op:
+            raise RuntimeError(
+                "torch.ops.deep_select.topk is not registered; build with "
+                "DEEP_SELECT_INCLUDE_MUSA_API=1"
+            )
+        print("Skipping AOT op smoke (torch.ops.deep_select.topk not loaded)")
+        return
+
+    is_mp31 = torch.musa.get_device_capability() == (3, 1)
+    torch.manual_seed(2026)
+
+    # 1-3: end > width (i32, i64, return_value=True)
+    x_ew = torch.randn(2, 4096, dtype=torch.float32, device="musa")
+    end_ew = torch.tensor([5120, 1024], dtype=torch.int32, device="musa")
+    _verify_aot_op_case(
+        "end_gt_width_i32", x_ew, 4096,
+        indices_type=torch.int32, sorted_index=True, end=end_ew,
+    )
+    _verify_aot_op_case(
+        "end_gt_width_i64", x_ew, 4096,
+        indices_type=torch.int64, sorted_index=True, end=end_ew,
+    )
+    _verify_aot_op_case(
+        "end_gt_width_ret_val", x_ew, 4096,
+        indices_type=torch.int32, sorted_index=True, return_value=True,
+        end=end_ew,
+    )
+
+    # 4: fp32_fused_4096
+    x_64k_f = torch.randn(2, 65536, dtype=torch.float32, device="musa")
+    _verify_aot_op_case("fp32_fused_4096", x_64k_f, 4096, sorted_index=True)
+
+    # 5: fp32_standalone_128k
+    x_128k_f = torch.randn(2, 131072, dtype=torch.float32, device="musa")
+    _verify_aot_op_case(
+        "fp32_standalone_128k", x_128k_f, 8192, sorted_index=True
+    )
+
+    # 6-7: fp32/bf16 auto_12288
+    _verify_aot_op_case(
+        "fp32_auto_12288", x_64k_f, 12288,
+        sorted_index=True, expect_error=not is_mp31,
+    )
+    x_64k_b = torch.randn(2, 65536, dtype=torch.bfloat16, device="musa")
+    _verify_aot_op_case(
+        "bf16_auto_12288", x_64k_b, 12288,
+        sorted_index=True, expect_error=not is_mp31,
+    )
+
+    # 8: bf16_unsorted_16384
+    x_32k_b = torch.randn(2, 32768, dtype=torch.bfloat16, device="musa")
+    _verify_aot_op_case(
+        "bf16_unsorted_16384", x_32k_b, 16384, sorted_index=False
+    )
+
+    # 9: t0_16384 (T=0 empty batch at topk=16384)
+    x_t0 = torch.empty(0, 32768, dtype=torch.float32, device="musa")
+    _verify_aot_op_case(
+        "t0_16384", x_t0, 16384,
+        sorted_index=True, expect_error=not is_mp31,
+    )
+
+    # 10: reject_w262145
+    x_262k_buf = torch.randn(1, 262152, dtype=torch.float32, device="musa")
+    x_262145 = x_262k_buf[:, :262145]
+    _verify_aot_op_case(
+        "reject_w262145", x_262145, 12288,
+        sorted_index=True, expect_error=True,
+    )
+
+    # 11: reject_ret_val_gt8k
+    _verify_aot_op_case(
+        "reject_ret_val_gt8k", x_64k_f, 12288,
+        sorted_index=True, return_value=True, expect_error=True,
+    )
+
+    # 12: end > width + output_idx_offset preserving -1 OOB fills & end=0
+    x_off = torch.randn(3, 4096, dtype=torch.float32, device="musa")
+    end_off = torch.tensor([0, 2000, 5000], dtype=torch.int32, device="musa")
+    idx_off = torch.tensor([10, 20, 30], dtype=torch.int32, device="musa")
+    _verify_aot_op_case(
+        "end_gt_width_offset_oob_and_end0", x_off, 8192,
+        indices_type=torch.int32, sorted_index=True,
+        end=end_off, output_idx_offset=idx_off, idx_oob_fill_value=-1,
+    )
+    print("AOT op smoke passed (12/12)")
+
+
 def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--aot-only",
+        action="store_true",
+        help="Run only the AOT torch.ops.deep_select.topk smoke cases.",
+    )
+    args = parser.parse_args()
     torch.set_default_device("musa")
+    if args.aot_only:
+        _run_aot_op_smoke_cases(require_op=True)
+        return
     assert deep_select.get_stride_requirement() == (32, 32)
     _run_semantic_matrix()
     _run_zero_batch_cases()
@@ -2704,6 +2948,7 @@ def main() -> None:
     _run_output_and_dispatch_cases()
     _run_boundary_shapes()
     _run_topk_large_extension_cases()
+    _run_aot_op_smoke_cases(require_op=False)
     _run_graph_case()
     _run_multi_stream_case()
     _run_kernelkit_profile_case()
