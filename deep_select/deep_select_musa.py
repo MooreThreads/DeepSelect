@@ -8,7 +8,9 @@ from typing import Optional
 import torch
 import torch_musa
 
+from . import musa_cpp
 from .musa_cpp import (
+    KernelSortOrder,
     launch_output_idx_offset,
     launch_sort_output,
     launch_sort_output_fused,
@@ -19,6 +21,8 @@ from .musa_cpp import (
 
 _INPUT_ALIGNMENT_BYTES = 32
 _OUTPUT_ALIGNMENT_BYTES = 32
+_MAX_TOPK = 16384
+_LARGE_SORT_MAX_TOPK = 8192
 _MAX_VOCAB_SIZE = 1 << 23
 _NAN_SENTINEL = 0x3F3F3F3F
 _EPILOGUE = os.environ.get("DEEP_SELECT_MUSA_EPILOGUE", "fused")
@@ -74,6 +78,16 @@ def _can_use_fast_path(
         or output_index.stride(-1) != 1
     ):
         return False
+    if topk > _LARGE_SORT_MAX_TOPK:
+        return musa_cpp.topk_native_supported(
+            topk,
+            input.shape[1],
+            return_value,
+            sorted_value,
+            sorted_index,
+            musa_cpp._device_capability(musa_cpp._device_index(input.device))
+            == (3, 1),
+        )
 
     return True
 
@@ -90,7 +104,7 @@ def _launch_fast_path(
     idx_oob_fill_value: int,
     value_oob_fill_value: float,
 ) -> None:
-    sorted_in_kernel = False
+    kernel_sort = KernelSortOrder.NONE
     if input.dtype == torch.bfloat16:
         launch_topk_bf16(
             input,
@@ -102,7 +116,7 @@ def _launch_fast_path(
             abort_when_nan_found,
         )
     else:
-        sorted_in_kernel = launch_topk_fp32(
+        kernel_sort = launch_topk_fp32(
             input,
             output_index,
             output_value,
@@ -111,10 +125,13 @@ def _launch_fast_path(
             value_oob_fill_value,
             abort_when_nan_found,
             sort_by_value=sorted_value,
+            sort_by_index=sorted_index,
         )
 
+    need_index_sort = sorted_index and kernel_sort != KernelSortOrder.INDEX
+    need_value_sort = sorted_value and kernel_sort != KernelSortOrder.VALUE
     if (
-        sorted_index
+        need_index_sort
         and not sorted_value
         and _EPILOGUE == "fused"
         and output_index.shape[0] <= _EPILOGUE_MAX_ROWS
@@ -125,7 +142,7 @@ def _launch_fast_path(
             output_index, output_value, end, output_idx_offset, input.shape[1]
         )
     else:
-        if (sorted_index or sorted_value) and not sorted_in_kernel:
+        if need_index_sort or need_value_sort:
             launch_sort_output(
                 output_index,
                 output_value,
@@ -153,6 +170,7 @@ def _write_selected_rows(
     output_idx_offset: Optional[torch.Tensor],
     abort_when_nan_found: bool,
 ) -> None:
+    valid_len = max(0, min(valid_len, input.shape[1]))
     if rows.numel() == 0 or valid_len == 0:
         return
 
@@ -285,8 +303,8 @@ def topk(
     batch_size, vocab_size = input.shape
     if not (isinstance(topk, int) and topk > 0):
         raise RuntimeError("topk must > 0")
-    if topk > 4096:
-        raise RuntimeError("topk must be <= 4096")
+    if topk > _MAX_TOPK:
+        raise RuntimeError(f"topk must be <= {_MAX_TOPK}")
     if vocab_size <= 0:
         raise RuntimeError("vocab_size must be > 0")
     if vocab_size >= _MAX_VOCAB_SIZE:
