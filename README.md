@@ -130,6 +130,15 @@ To build the native MUSA extension from source instead:
 DEEP_SELECT_BUILD_TARGET_PLATFORM=MUSA python3 -m pip install -v .
 ```
 
+Set `TORCH_MUSA_ARCH_LIST=32` when building for S6000 (MP32), or
+`TORCH_MUSA_ARCH_LIST='31;32'` to target MP31 and MP32 with a compatible
+toolkit. Note that [`docker/Dockerfile.musa-build`](docker/Dockerfile.musa-build)
+targets the MUSA 5.2 release stack and still builds MP31-only wheels by default;
+MP32 and dual-arch `'31;32'` wheels require a MUSA 5.3+ toolchain with
+`TORCH_MUSA_ARCH_LIST` set explicitly. The source-checkout JIT builds for the
+input tensor's device. The BF16 persistent grid and SMEM bitset index sorters
+adapt to MUSA devices `>= (3, 1)` (MP31/MP32+).
+
 See [`docs/install-musa.md`](docs/install-musa.md) for prerequisites,
 verification, and troubleshooting.
 
@@ -212,8 +221,8 @@ CUDA and MUSA skip NaN checking for rows whose valid length is `<= topk`.
 ### MUSA FP32 two-stage dispatch
 
 Set `DEEP_SELECT_MUSA_FP32_TWO_STAGE=1` to opt in to the two-stage selector
-(off by default). When enabled on MP31 `(3, 1)`, it handles contiguous FP32
-inputs without `end`, 1 to 16 rows, widths from 262144 to 524288 divisible by
+(off by default). When enabled on MUSA `>= (3, 1)` (MP31/MP32+), it handles contiguous FP32
+inputs without `end`, 1 to 16 rows, widths from 262144 to 1048576 divisible by
 four, and `topk` from 128 to 2048 (`topk > 1024` uses the existing value sort
 when requested). The partition scan uses cyclic 128-element warp-tile
 partitioning with unified deferred `compact12` fallback when a partition

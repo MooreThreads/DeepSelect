@@ -22,11 +22,11 @@ git submodule update --init --recursive
 
 公共 `deep_select.topk` 接口与 CUDA/Ascend 后端保持一致；除上游公共接口本身
 不支持的 `begin` 和 `hint` 外，`topk <= 8192` 的非空合法输入均由 MUSA
-C++/`.mu` kernel 处理。对于 `8192 < topk <= 16384`，无排序调用以及 MP31
-`(3, 1)` 上 `width <= 262144` 的仅索引 `sorted_index=True`（`sorted_value=False`、
+C++/`.mu` kernel 处理。对于 `8192 < topk <= 16384`，无排序调用以及 MP31+
+（`>= (3, 1)`）上 `width <= 262144` 的仅索引 `sorted_index=True`（`sorted_value=False`、
 `return_value=False`）同样走原生 MUSA kernel（自动 SMEM bitset 排序）；
 其余不支持的组合（`sorted_value=True`、`sorted_index=True` 且
-`return_value=True` 或 `width > 262144`，以及非 MP31 设备上的
+`return_value=True` 或 `width > 262144`，以及低于 MP31 的设备上的
 `sorted_index=True`）回退到 Python `_fallback_topk`（`torch.topk`），原生
 `musa_api.mu` 接口也会显式拒绝这些组合。
 
@@ -34,7 +34,7 @@ C++/`.mu` kernel 处理。对于 `8192 < topk <= 16384`，无排序调用以及 
 
 - BF16 和 FP32 输入；
 - `topk=1..16384`（`2048 < topk <= 16384` 仅索引 `sorted_index=True`、
-  `return_value=False`、`width <= 262144` 在 MP31 `(3, 1)` 上自动启用 SMEM
+  `return_value=False`、`width <= 262144` 在 MP31+（`>= (3, 1)`）上自动启用 SMEM
   bitset 排序；`topk > 8192` 的不支持组合回退到 `torch.topk`）；
 - int32/int64 index；
 - return value、用户提供的 index output buffer；
@@ -95,9 +95,9 @@ index/value fill。一般变长行只读取 `end[row]` 之前的数据。
 
 排序、offset 和 fill 均在原生扩展中完成（`topk > 8192` 的不支持组合见上文回退说明）。
 对于仅索引 `sorted_index=True`（`sorted_value=False`、`return_value=False`）且
-`2048 < topk <= 16384`、`width <= 262144` 的调用，MP31 `(3, 1)` 设备上无需
+`2048 < topk <= 16384`、`width <= 262144` 的调用，MP31+（`>= (3, 1)`）设备上无需
 环境变量开关即自动启用 SMEM bitset 索引排序（48 KB / `49,152 B` 静态共享内存
-预算，非 MP31 设备关闭）：
+预算，低于 MP31 的设备关闭）：
 
 - FP32 `width <= 65536` 使用融合 `compact12` bitset kernel（`1024` 线程与
   `4096` 候选缓冲，消除额外排序 epilogue）；
@@ -105,7 +105,7 @@ index/value fill。一般变长行只读取 `end[row]` 之前的数据。
   `compact12` 完整的 `4096` 候选缓冲；
 - 单行 `rows == 1`、`width > 131072` 且 `4096 < topk <= 8192` 回退到
   `radix_sort_large_index_output_kernel`；
-- 非 MP31 设备在 `2048 < topk <= 4096` 使用 `sort_output_kernel`，在
+- 低于 MP31 的设备在 `2048 < topk <= 4096` 使用 `sort_output_kernel`，在
   `4096 < topk <= 8192` 使用 `radix_sort_large_index_output_kernel`（仅索引）
   或 `sort_output_large_index_kernel`（含值），在 `8192 < topk <= 16384` 且
   `sorted_index=True` 时回退到 `torch.topk`（原生 `musa_api.mu` 显式拒绝）。

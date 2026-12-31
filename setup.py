@@ -301,7 +301,6 @@ def build_on_musa_platform():
             "cxx": ["-O3"],
             "mcc": [
                 "-O3",
-                "--offload-arch=mp_31",
                 "-ffast-math",
                 "-Wno-error=address-of-temporary",
                 "-fmusa-flush-denormals-to-zero",
@@ -314,6 +313,18 @@ def build_on_musa_platform():
                 "-mtgpu-fold-global-ldst=1",
             ],
         },
+    )
+    arch_prefix = "--offload-arch=mp_"
+    mcc_flags = extension.extra_compile_args["mcc"]
+    if not any(flag.startswith(arch_prefix) for flag in mcc_flags):
+        mcc_flags.append("--offload-arch=mp_31")
+    architectures = [
+        flag.removeprefix(arch_prefix)
+        for flag in mcc_flags
+        if flag.startswith(arch_prefix)
+    ]
+    extension.define_macros.append(
+        ("DEEP_SELECT_MUSA_ARCHS", "_".join(architectures))
     )
     return ([extension], BuildExtension)
 
