@@ -176,17 +176,28 @@ def _fp32_persist_parts(
     return parts
 
 
-def _two_stage_parts(rows: int, topk: int, num_sms: int) -> int:
+def _two_stage_parts(
+    rows: int, topk: int, num_sms: int, cap: tuple[int, int] = (3, 2)
+) -> int:
     if rows <= 0 or num_sms <= 0:
         return 1
     max_parts = 8 if rows > 8 and 512 < topk <= 1024 else _TWO_STAGE_PARTS
+    if cap < (3, 2):
+        return max_parts
     sm_cap = max(4, (4 * num_sms) // rows)
     return max(1, min(max_parts, sm_cap))
 
 
-def _multi_cta_parts(width: int, num_sms: int, rows: int = 1) -> int:
+def _multi_cta_parts(
+    width: int,
+    num_sms: int,
+    rows: int = 1,
+    cap: tuple[int, int] = (3, 2),
+) -> int:
     if num_sms < 2 or rows <= 0:
         return max(0, min(1, num_sms))
+    if cap < (3, 2):
+        return 48 if width >= 1048576 else 32
     if width >= 1048576:
         target = max(min(num_sms, 48), (4 * num_sms) // rows)
     else:
@@ -333,7 +344,7 @@ def launch_topk_bf16(
             abort_when_nan_found,
         )
         return
-    multi_parts = _multi_cta_parts(width, num_sms, rows)
+    multi_parts = _multi_cta_parts(width, num_sms, rows, cap)
     if (
         end is None
         and rows <= 8
@@ -402,7 +413,7 @@ def launch_topk_fp32(
         and input.is_contiguous()
         and cap >= (3, 1)
     ):
-        parts = _two_stage_parts(rows, topk, num_sms)
+        parts = _two_stage_parts(rows, topk, num_sms, cap)
         launch = getattr(module, "topk_fp32_two_stage", None)
         if launch is not None:
             scratch = _get_scratch(
@@ -459,7 +470,7 @@ def launch_topk_fp32(
                 )
                 else KernelSortOrder.NONE
             )
-    multi_parts = _multi_cta_parts(width, num_sms, rows)
+    multi_parts = _multi_cta_parts(width, num_sms, rows, cap)
     if (
         end is None
         and rows <= 8

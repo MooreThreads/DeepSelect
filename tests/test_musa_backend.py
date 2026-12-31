@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from functools import partial
 import argparse
+import ast
 import importlib
 import importlib.util
 import os
@@ -967,6 +968,67 @@ def _run_arch_dispatch_and_build_info_cases() -> None:
             == "unknown"
         )
         assert gen_build_info._resolve_build_arch(None, {}) == "unknown"
+
+    setup_path = pathlib.Path(__file__).resolve().parents[1] / "setup.py"
+    setup_tree = ast.parse(
+        setup_path.read_text(encoding="utf-8"), filename=str(setup_path)
+    )
+    build_fn_node = next(
+        node
+        for node in setup_tree.body
+        if isinstance(node, ast.FunctionDef)
+        and node.name == "build_on_musa_platform"
+    )
+    setup_ns = {
+        "__file__": str(setup_path),
+        "os": os,
+        "Path": pathlib.Path,
+    }
+    exec(
+        compile(
+            ast.Module(body=[build_fn_node], type_ignores=[]),
+            str(setup_path),
+            "exec",
+        ),
+        setup_ns,
+    )
+    build_on_musa_platform = setup_ns["build_on_musa_platform"]
+
+    def _fake_musa_extension(extra_arch_flags: list[str]):
+        def _factory(
+            name, sources, include_dirs=None, extra_compile_args=None, **kwargs
+        ):
+            compile_args = {
+                k: list(v) for k, v in (extra_compile_args or {}).items()
+            }
+            compile_args.setdefault("mcc", []).extend(extra_arch_flags)
+            return types.SimpleNamespace(
+                name=name,
+                sources=sources,
+                include_dirs=include_dirs,
+                extra_compile_args=compile_args,
+                define_macros=[],
+            )
+
+        return _factory
+
+    with unittest.mock.patch(
+        "torch_musa.utils.musa_extension.MUSAExtension",
+        side_effect=_fake_musa_extension([]),
+    ):
+        exts, _ = build_on_musa_platform()
+        assert "--offload-arch=mp_31" in exts[0].extra_compile_args["mcc"]
+        assert ("DEEP_SELECT_MUSA_ARCHS", "31") in exts[0].define_macros
+
+    with unittest.mock.patch(
+        "torch_musa.utils.musa_extension.MUSAExtension",
+        side_effect=_fake_musa_extension(["--offload-arch=mp_32"]),
+    ):
+        exts, _ = build_on_musa_platform()
+        mcc_flags = exts[0].extra_compile_args["mcc"]
+        assert "--offload-arch=mp_32" in mcc_flags
+        assert "--offload-arch=mp_31" not in mcc_flags
+        assert ("DEEP_SELECT_MUSA_ARCHS", "32") in exts[0].define_macros
 
 
 def _run_native_sample_survivor_cases() -> None:
@@ -3638,6 +3700,10 @@ def _run_capability_dispatch_cases() -> None:
     assert musa_cpp._multi_cta_parts(1048576, 38, 8) == 38
     assert musa_cpp._multi_cta_parts(262144, 38, 6) == 32
     assert musa_cpp._multi_cta_parts(1048576, 56, 6) == 48
+    assert musa_cpp._multi_cta_parts(1048576, 56, 1, (3, 1)) == 48
+    assert musa_cpp._multi_cta_parts(262144, 56, 1, (3, 1)) == 32
+    assert musa_cpp._two_stage_parts(16, 512, 48, (3, 1)) == 16
+    assert musa_cpp._two_stage_parts(16, 1024, 48, (3, 1)) == 8
 
     for rows, width, topk in (
         (1, 131072, 512),

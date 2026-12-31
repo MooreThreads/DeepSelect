@@ -1415,7 +1415,15 @@ __global__ void finish_topk_kernel(
 }
 
 int select_threads(int64_t rows, int64_t width, int num_sms,
-                   int max_threads_per_sm) {
+                   int max_threads_per_sm, bool is_mp32_plus) {
+  if (!is_mp32_plus) {
+    if (rows <= 96 && width >= 8192) return 1024;
+    if (rows <= 192) return 512;
+    if (rows <= 512 && width >= 131072) return 1024;
+    if (rows <= 1024 && width >= 65536) return 512;
+    if (rows > 320 && width <= 16384) return 128;
+    return 256;
+  }
   const int safe_sms = num_sms > 0 ? num_sms : 1;
   const int ctas_1024 =
       safe_sms * (max_threads_per_sm >= 2048 ? max_threads_per_sm / 1024 : 1);
@@ -1467,7 +1475,7 @@ void launch_topk_bf16_typed(
     __mt_bfloat16* values, int64_t value_stride, const int* end_ptr,
     OutIndexT idx_fill, __mt_bfloat16 value_fill, int topk,
     bool return_value, bool abort_when_nan_found, int num_sms,
-    int max_threads_per_sm, musaStream_t stream) {
+    int max_threads_per_sm, bool is_mp32_plus, musaStream_t stream) {
   const bool use_short = rows <= 8 && width <= 2048 && topk <= 1024 &&
       topk <= width && end_ptr == nullptr && input_stride == width &&
       values == nullptr && !return_value && !abort_when_nan_found;
@@ -1478,7 +1486,7 @@ void launch_topk_bf16_typed(
     return;
   }
   const int threads =
-      select_threads(rows, width, num_sms, max_threads_per_sm);
+      select_threads(rows, width, num_sms, max_threads_per_sm, is_mp32_plus);
   const bool use_sample_survivor =
       rows >= 512 && width >= 65536 && topk == 512 && end_ptr == nullptr &&
       input_stride == width;
@@ -2711,7 +2719,7 @@ int launch_topk_fp32_typed(
     int64_t input_stride, int64_t output_stride, float* values,
     int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
     float value_fill, int topk, bool return_value, bool sort_by_value,
-    int num_sms, int max_threads_per_sm, musaStream_t stream,
+    int num_sms, int max_threads_per_sm, bool is_mp32_plus, musaStream_t stream,
     bool sort_by_index, bool supports_bitset) {
   const bool use_fused_bitset = should_use_fused_bitset(
       topk, width, rows, return_value, sort_by_value, sort_by_index,
@@ -2755,7 +2763,7 @@ int launch_topk_fp32_typed(
     return sort_by_value ? kKernelSortByValue : kKernelSortNone;
   }
   const int threads =
-      select_threads(rows, width, num_sms, max_threads_per_sm);
+      select_threads(rows, width, num_sms, max_threads_per_sm, is_mp32_plus);
   const bool use_compact12 =
       (width >= 16384 && topk % 32 == 0 && compact12_topk_ok(topk)) ||
       (rows > 8 && width >= 65536 && compact12_topk_ok(topk));
@@ -4652,11 +4660,14 @@ int launch_topk_fp32(
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   at::musa::MUSAGuard guard(input.device());
   const auto stream = at::musa::getCurrentMUSAStream(input.device().index());
-  const bool supports_bitset = is_mp31_or_newer_device(input.device().index());
+  int major = 0;
+  int minor = 0;
   int num_sms = 0;
   int max_threads_per_sm = 0;
-  get_cached_device_props(input.device().index(), nullptr, nullptr, &num_sms,
+  get_cached_device_props(input.device().index(), &major, &minor, &num_sms,
                           &max_threads_per_sm);
+  const bool supports_bitset = major > 3 || (major == 3 && minor >= 1);
+  const bool is_mp32_plus = major > 3 || (major == 3 && minor >= 2);
   const float* input_ptr = input.data_ptr<float>();
   int kernel_sort = kKernelSortNone;
   if (output.scalar_type() == at::kInt)
@@ -4665,14 +4676,16 @@ int launch_topk_fp32(
         output_stride, values, value_stride, end_ptr,
         static_cast<int32_t>(idx_fill64), static_cast<float>(value_fill64),
         topk, output_value.has_value(), sort_by_value, num_sms,
-        max_threads_per_sm, stream, sort_by_index, supports_bitset);
+        max_threads_per_sm, is_mp32_plus, stream, sort_by_index,
+        supports_bitset);
   else
     kernel_sort = launch_topk_fp32_typed(
         input_ptr, output.data_ptr<int64_t>(), rows, width, input_stride,
         output_stride, values, value_stride, end_ptr,
         static_cast<int64_t>(idx_fill64), static_cast<float>(value_fill64),
         topk, output_value.has_value(), sort_by_value, num_sms,
-        max_threads_per_sm, stream, sort_by_index, supports_bitset);
+        max_threads_per_sm, is_mp32_plus, stream, sort_by_index,
+        supports_bitset);
   if (abort_when_nan_found) {
     if (output.scalar_type() == at::kInt)
       launch_nan_guard(output.data_ptr<int32_t>(), rows, output_stride, stream);
@@ -4738,24 +4751,27 @@ void launch_topk_bf16(
       reinterpret_cast<const __mt_bfloat16*>(input.data_ptr());
   at::musa::MUSAGuard guard(input.device());
   const auto stream = at::musa::getCurrentMUSAStream(input.device().index());
+  int major = 0;
+  int minor = 0;
   int num_sms = 0;
   int max_threads_per_sm = 0;
-  get_cached_device_props(input.device().index(), nullptr, nullptr, &num_sms,
+  get_cached_device_props(input.device().index(), &major, &minor, &num_sms,
                           &max_threads_per_sm);
+  const bool is_mp32_plus = major > 3 || (major == 3 && minor >= 2);
   if (output.scalar_type() == at::kInt)
     launch_topk_bf16_typed(
         input_ptr, output.data_ptr<int32_t>(), rows, width, input_stride,
         output_stride, value_ptr, value_stride, end_ptr,
         static_cast<int32_t>(idx_fill64), fill_bits.value, topk,
         output_value.has_value(), abort_when_nan_found, num_sms,
-        max_threads_per_sm, stream);
+        max_threads_per_sm, is_mp32_plus, stream);
   else
     launch_topk_bf16_typed(
         input_ptr, output.data_ptr<int64_t>(), rows, width, input_stride,
         output_stride, value_ptr, value_stride, end_ptr,
         static_cast<int64_t>(idx_fill64), fill_bits.value, topk,
         output_value.has_value(), abort_when_nan_found, num_sms,
-        max_threads_per_sm, stream);
+        max_threads_per_sm, is_mp32_plus, stream);
   if (abort_when_nan_found) {
     if (output.scalar_type() == at::kInt)
       launch_nan_guard(output.data_ptr<int32_t>(), rows, output_stride, stream);
@@ -7086,12 +7102,6 @@ inline const void* bf16_persist_kernel_ptr(int threads, bool out32) {
                  : reinterpret_cast<const void*>(
                        &topk_bf16_persist_kernel<1024, int64_t>);
   }
-  if (threads == 512) {
-    return out32 ? reinterpret_cast<const void*>(
-                       &topk_bf16_persist_kernel<512, int32_t>)
-                 : reinterpret_cast<const void*>(
-                       &topk_bf16_persist_kernel<512, int64_t>);
-  }
   return out32 ? reinterpret_cast<const void*>(
                      &topk_bf16_persist_kernel<256, int32_t>)
                : reinterpret_cast<const void*>(
@@ -7099,8 +7109,11 @@ inline const void* bf16_persist_kernel_ptr(int threads, bool out32) {
 }
 
 pybind11::dict bf16_persist_kernel_attrs(int64_t threads64, bool out32) {
-  const musaFuncAttributes a = query_func_attrs(
-      bf16_persist_kernel_ptr(static_cast<int>(threads64), out32));
+  const int threads = static_cast<int>(threads64);
+  TORCH_CHECK(threads == 256 || threads == 1024,
+              "worker threads must be 256 or 1024");
+  const musaFuncAttributes a =
+      query_func_attrs(bf16_persist_kernel_ptr(threads, out32));
   pybind11::dict d;
   d["numRegs"] = a.numRegs;
   d["localBytes"] = static_cast<int64_t>(a.localSizeBytes);
@@ -7116,11 +7129,11 @@ int64_t persist_max_resident_ctas(int64_t device_index, int64_t threads64,
                                   bool out32) {
   const int device = static_cast<int>(device_index);
   const int threads = static_cast<int>(threads64);
-  TORCH_CHECK(threads == 256 || threads == 512 || threads == 1024,
-              "worker threads must be 256, 512, or 1024");
+  TORCH_CHECK(threads == 256 || threads == 1024,
+              "worker threads must be 256 or 1024");
   constexpr int kMaxCachedDevices = 32;
-  static std::atomic<int> cache[kMaxCachedDevices][3][2]{};
-  const int t_idx = (threads == 1024) ? 2 : (threads == 512 ? 1 : 0);
+  static std::atomic<int> cache[kMaxCachedDevices][2][2]{};
+  const int t_idx = (threads == 1024) ? 1 : 0;
   const int o_idx = out32 ? 1 : 0;
   if (device >= 0 && device < kMaxCachedDevices) {
     const int cached = cache[device][t_idx][o_idx].load(std::memory_order_relaxed);
@@ -7161,8 +7174,8 @@ void launch_topk_bf16_persist(const at::Tensor& input, at::Tensor& output,
   const int topk = static_cast<int>(output.size(1));
   const int parts = static_cast<int>(parts64);
   const int threads = static_cast<int>(threads64);
-  TORCH_CHECK(threads == 256 || threads == 512 || threads == 1024,
-              "worker threads must be 256, 512, or 1024");
+  TORCH_CHECK(threads == 256 || threads == 1024,
+              "worker threads must be 256 or 1024");
   const bool out32 = output.scalar_type() == at::kInt;
   const int64_t max_resident =
       persist_max_resident_ctas(dev_idx, threads, out32);
@@ -7212,15 +7225,6 @@ void launch_topk_bf16_persist(const at::Tensor& input, at::Tensor& output,
           rows, width, topk, out_stride, value_stride, abort_flag);
     else
       topk_bf16_persist_kernel<1024, int64_t><<<grid, 1024, 0, stream>>>(
-          input_ptr, output.data_ptr<int64_t>(), value_ptr, scratch_ptr, bar,
-          rows, width, topk, out_stride, value_stride, abort_flag);
-  } else if (threads == 512) {
-    if (out32)
-      topk_bf16_persist_kernel<512, int32_t><<<grid, 512, 0, stream>>>(
-          input_ptr, output.data_ptr<int32_t>(), value_ptr, scratch_ptr, bar,
-          rows, width, topk, out_stride, value_stride, abort_flag);
-    else
-      topk_bf16_persist_kernel<512, int64_t><<<grid, 512, 0, stream>>>(
           input_ptr, output.data_ptr<int64_t>(), value_ptr, scratch_ptr, bar,
           rows, width, topk, out_stride, value_stride, abort_flag);
   } else {

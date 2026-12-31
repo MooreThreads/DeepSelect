@@ -132,9 +132,12 @@ DEEP_SELECT_BUILD_TARGET_PLATFORM=MUSA python3 -m pip install -v .
 
 Set `TORCH_MUSA_ARCH_LIST=32` when building for S6000 (MP32), or
 `TORCH_MUSA_ARCH_LIST='31;32'` to target MP31 and MP32 with a compatible
-toolkit. The source-checkout JIT builds for the input tensor's device.
-The BF16 persistent grid and SMEM bitset index sorters adapt to MUSA devices
-`>= (3, 1)` (MP31/MP32+).
+toolkit. Note that [`docker/Dockerfile.musa-build`](docker/Dockerfile.musa-build)
+targets the MUSA 5.2 release stack and still builds MP31-only wheels by default;
+MP32 and dual-arch `'31;32'` wheels require a MUSA 5.3+ toolchain with
+`TORCH_MUSA_ARCH_LIST` set explicitly. The source-checkout JIT builds for the
+input tensor's device. The BF16 persistent grid and SMEM bitset index sorters
+adapt to MUSA devices `>= (3, 1)` (MP31/MP32+).
 
 See [`docs/install-musa.md`](docs/install-musa.md) for prerequisites,
 verification, and troubleshooting.

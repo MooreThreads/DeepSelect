@@ -315,9 +315,12 @@ def build_on_musa_platform():
         },
     )
     arch_prefix = "--offload-arch=mp_"
+    mcc_flags = extension.extra_compile_args["mcc"]
+    if not any(flag.startswith(arch_prefix) for flag in mcc_flags):
+        mcc_flags.append("--offload-arch=mp_31")
     architectures = [
         flag.removeprefix(arch_prefix)
-        for flag in extension.extra_compile_args["mcc"]
+        for flag in mcc_flags
         if flag.startswith(arch_prefix)
     ]
     extension.define_macros.append(
