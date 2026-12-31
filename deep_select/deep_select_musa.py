@@ -104,6 +104,7 @@ def _launch_fast_path(
     end: Optional[torch.Tensor],
     idx_oob_fill_value: int,
     value_oob_fill_value: float,
+    begin: Optional[torch.Tensor] = None,
 ) -> None:
     kernel_sort = KernelSortOrder.NONE
     if input.dtype == torch.bfloat16:
@@ -115,6 +116,7 @@ def _launch_fast_path(
             idx_oob_fill_value,
             value_oob_fill_value,
             abort_when_nan_found,
+            begin=begin,
         )
     else:
         kernel_sort = launch_topk_fp32(
@@ -127,6 +129,7 @@ def _launch_fast_path(
             abort_when_nan_found,
             sort_by_value=sorted_value,
             sort_by_index=sorted_index,
+            begin=begin,
         )
 
     need_index_sort = sorted_index and kernel_sort != KernelSortOrder.INDEX
@@ -140,7 +143,12 @@ def _launch_fast_path(
         and output_idx_offset is not None
     ):
         launch_sort_output_fused(
-            output_index, output_value, end, output_idx_offset, input.shape[1]
+            output_index,
+            output_value,
+            end,
+            output_idx_offset,
+            input.shape[1],
+            begin=begin,
         )
     else:
         if need_index_sort or need_value_sort:
@@ -150,11 +158,16 @@ def _launch_fast_path(
                 end,
                 input.shape[1],
                 sorted_value,
+                begin=begin,
             )
 
         if output_idx_offset is not None:
             launch_output_idx_offset(
-                output_index, end, output_idx_offset, input.shape[1]
+                output_index,
+                end,
+                output_idx_offset,
+                input.shape[1],
+                begin=begin,
             )
 
 
@@ -162,6 +175,7 @@ def _write_selected_rows(
     *,
     input: torch.Tensor,
     rows: torch.Tensor,
+    start_col: int,
     valid_len: int,
     topk: int,
     sorted_value: bool,
@@ -171,11 +185,13 @@ def _write_selected_rows(
     output_idx_offset: Optional[torch.Tensor],
     abort_when_nan_found: bool,
 ) -> None:
-    valid_len = max(0, min(valid_len, input.shape[1]))
+    vocab_size = input.shape[1]
+    start_col = max(0, min(start_col, vocab_size))
+    valid_len = max(0, min(valid_len, vocab_size - start_col))
     if rows.numel() == 0 or valid_len == 0:
         return
 
-    source = input.index_select(0, rows)[:, :valid_len]
+    source = input.index_select(0, rows)[:, start_col : start_col + valid_len]
     if valid_len > topk:
         has_nan = torch.isnan(source).any(dim=1)
     else:
@@ -220,6 +236,7 @@ def _fallback_topk(
     *,
     input: torch.Tensor,
     topk: int,
+    begin: Optional[torch.Tensor],
     end: Optional[torch.Tensor],
     sorted_value: bool,
     sorted_index: bool,
@@ -235,7 +252,7 @@ def _fallback_topk(
         output_value.fill_(value_oob_fill_value)
 
     batch_size, vocab_size = input.shape
-    if end is None:
+    if begin is None and end is None:
         has_nan = (
             torch.isnan(input).any(dim=1)
             if vocab_size > topk
@@ -265,12 +282,38 @@ def _fallback_topk(
             output_index[has_nan, 0] = _NAN_SENTINEL
         return
 
-    for valid_len in torch.unique(end).cpu().tolist():
-        rows = torch.nonzero(end == valid_len, as_tuple=False).flatten().to(torch.int64)
+    if begin is None:
+        for valid_len in torch.unique(end).cpu().tolist():
+            rows = torch.nonzero(end == valid_len, as_tuple=False).flatten().to(torch.int64)
+            _write_selected_rows(
+                input=input,
+                rows=rows,
+                start_col=0,
+                valid_len=int(valid_len),
+                topk=topk,
+                sorted_value=sorted_value,
+                sorted_index=sorted_index,
+                output_value=output_value,
+                output_index=output_index,
+                output_idx_offset=output_idx_offset,
+                abort_when_nan_found=abort_when_nan_found,
+            )
+        return
+
+    b_cpu = begin.cpu().tolist()
+    e_cpu = end.cpu().tolist() if end is not None else [vocab_size] * batch_size
+    groups: dict[tuple[int, int], list[int]] = {}
+    for row_idx, (b_val, e_val) in enumerate(zip(b_cpu, e_cpu)):
+        b_clamped = max(0, min(int(b_val), vocab_size))
+        e_clamped = max(b_clamped, min(int(e_val), vocab_size))
+        groups.setdefault((b_clamped, e_clamped - b_clamped), []).append(row_idx)
+    for (start_col, valid_len), row_list in groups.items():
+        rows = torch.tensor(row_list, dtype=torch.int64, device=input.device)
         _write_selected_rows(
             input=input,
             rows=rows,
-            valid_len=int(valid_len),
+            start_col=start_col,
+            valid_len=valid_len,
             topk=topk,
             sorted_value=sorted_value,
             sorted_index=sorted_index,
@@ -312,8 +355,6 @@ def topk(
         raise RuntimeError("vocab_size must be < 2^23")
     if batch_size > 0xFFFFFFFF:
         raise RuntimeError("batch size exceeds uint32 capacity")
-    if begin is not None:
-        raise RuntimeError("`begin` is not supported currently")
     if sorted_value and not return_value:
         raise RuntimeError("`return_value` must be enabled when `sorted_value` is True")
     if sorted_value and sorted_index:
@@ -330,6 +371,15 @@ def topk(
             f"input.stride(0) must be a multiple of {_INPUT_ALIGNMENT_BYTES} bytes"
         )
 
+    if begin is not None:
+        _check_tensor(
+            "begin",
+            begin,
+            device=dev,
+            shape=(batch_size,),
+            dtype=torch.int32,
+            contiguous=True,
+        )
     if end is not None:
         _check_tensor(
             "end",
@@ -406,12 +456,14 @@ def topk(
             end,
             idx_oob_fill_value,
             value_oob_fill_value,
+            begin=begin,
         )
         return
 
     _fallback_topk(
         input=input,
         topk=topk,
+        begin=begin,
         end=end,
         sorted_value=sorted_value,
         sorted_index=sorted_index,

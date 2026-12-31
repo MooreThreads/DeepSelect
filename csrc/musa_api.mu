@@ -38,7 +38,6 @@ void topk(
               "input must be float32 or bfloat16");
   TORCH_CHECK(input.size(1) > 0 && input.size(1) < (1 << 23),
               "input width must be in [1, 2^23)");
-  TORCH_CHECK(!begin.has_value(), "begin is not supported");
   TORCH_CHECK(topk > 0 && topk <= kMaxTopK,
               "topk must be in [1, 16384]");
   TORCH_CHECK(
@@ -64,6 +63,11 @@ void topk(
                   output_index.size(1) >= topk,
               "output_index must be an int32 or int64 MUSA tensor with at least "
               "[input.size(0), topk] elements");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->device() == input.device() &&
+                   begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == input.size(0) && begin->is_contiguous()),
+              "begin must be a contiguous int32 MUSA tensor with one value per row");
   TORCH_CHECK(!end.has_value() ||
                   (end->device() == input.device() &&
                    end->scalar_type() == at::kInt && end->dim() == 1 &&
@@ -101,19 +105,20 @@ void topk(
   if (input.scalar_type() == at::kFloat) {
     kernel_sort = launch_topk_fp32(
         input, output, values, end, idx_oob_fill_value, value_oob_fill_value,
-        abort_when_nan_found, sorted_value, sorted_index);
+        abort_when_nan_found, sorted_value, sorted_index, begin);
   } else {
     launch_topk_bf16(input, output, values, end, idx_oob_fill_value,
-                     value_oob_fill_value, abort_when_nan_found);
+                     value_oob_fill_value, abort_when_nan_found, begin);
   }
   const bool need_sort =
       (sorted_value && kernel_sort != kKernelSortByValue) ||
       (sorted_index && kernel_sort != kKernelSortByIndex);
   if (need_sort) {
-    launch_sort_output(output, values, end, input.size(1), sorted_value);
+    launch_sort_output(output, values, end, input.size(1), sorted_value, begin);
   }
   if (output_idx_offset.has_value()) {
-    launch_output_idx_offset(output, end, *output_idx_offset, input.size(1));
+    launch_output_idx_offset(output, end, *output_idx_offset, input.size(1),
+                             begin);
   }
 }
 

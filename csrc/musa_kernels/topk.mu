@@ -250,6 +250,55 @@ __device__ __forceinline__ uint16_t ordered_key(__mt_bfloat16 value) {
   return ordered_key_from_bits(raw_bits(value));
 }
 
+__device__ __forceinline__ __mt_bfloat16 bf16_from_ordered_key(uint16_t key) {
+  Bf16Bits converted;
+  converted.bits = (key & 0x8000u) ? static_cast<uint16_t>(key ^ 0x8000u)
+                                   : static_cast<uint16_t>(~key);
+  return converted.value;
+}
+
+__device__ __forceinline__ void resolve_row_range(
+    int row_index, int64_t width, const int* __restrict__ begin_ptr,
+    const int* __restrict__ end_ptr, int64_t* out_begin, int64_t* out_len) {
+  int64_t b = begin_ptr ? static_cast<int64_t>(begin_ptr[row_index]) : 0;
+  int64_t e = end_ptr ? static_cast<int64_t>(end_ptr[row_index]) : width;
+  if (b < 0) b = 0;
+  if (b > width) b = width;
+  if (e < b) e = b;
+  if (e > width) e = width;
+  *out_begin = b;
+  *out_len = e - b;
+}
+
+__device__ __forceinline__ int resolve_clamped_len(
+    int row_index, int full_length, const int* __restrict__ begin_ptr,
+    const int* __restrict__ end_ptr) {
+  int b = begin_ptr ? begin_ptr[row_index] : 0;
+  int e = end_ptr ? end_ptr[row_index] : full_length;
+  if (b < 0) b = 0;
+  if (b > full_length) b = full_length;
+  if (e < b) e = b;
+  if (e > full_length) e = full_length;
+  return e - b;
+}
+
+__device__ __forceinline__ int resolve_valid_count(
+    int row_index, int full_length, int topk,
+    const int* __restrict__ begin_ptr, const int* __restrict__ end_ptr) {
+  const int len = resolve_clamped_len(row_index, full_length, begin_ptr, end_ptr);
+  return len < topk ? len : topk;
+}
+
+template <int kVecElems, typename T>
+__device__ __forceinline__ int64_t align_head_elems(const T* row,
+                                                    int64_t row_len) {
+  const uintptr_t mis_bytes = reinterpret_cast<uintptr_t>(row) & uintptr_t{15};
+  if (mis_bytes == 0) return 0;
+  const int64_t mis_elems = static_cast<int64_t>(mis_bytes / sizeof(T));
+  const int64_t head = kVecElems - mis_elems;
+  return head < row_len ? head : row_len;
+}
+
 __device__ __forceinline__ uint32_t u32_max(uint32_t a, uint32_t b) {
   return a > b ? a : b;
 }
@@ -468,7 +517,8 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
                       __mt_bfloat16* __restrict__ values,
                       int64_t value_stride, const int* __restrict__ end_ptr,
                       OutIndexT idx_fill, __mt_bfloat16 value_fill, int topk,
-                      bool return_value) {
+                      bool return_value,
+                      const int* __restrict__ begin_ptr = nullptr) {
   __shared__ int histogram[kRadix];
   __shared__ int output_count;
   __shared__ int threshold_hi;
@@ -479,11 +529,12 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
   const __mt_bfloat16* row =
-      input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   __mt_bfloat16* row_values =
@@ -512,11 +563,21 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
   }
   __syncthreads();
 
-  const int64_t aligned_width = row_width & ~int64_t{7};
+  const int64_t head = align_head_elems<8>(row, row_width);
+  const __mt_bfloat16* arow = row + head;
+  const int64_t nvec = (row_width - head) >> 3;
+  const int64_t aligned_width = nvec << 3;
+  const int64_t tail_start = head + aligned_width;
 
+  for (int64_t index = tid; index < head; index += kThreads) {
+    const __mt_bfloat16 value = row[index];
+    const uint16_t raw = raw_bits(value);
+    if (is_nan_key(raw)) atomicAdd(&nan_count, 1);
+    atomicAdd(&histogram[ordered_key(value) >> 8], 1);
+  }
   for (int64_t index = static_cast<int64_t>(tid) * 8;
        index < aligned_width; index += static_cast<int64_t>(kThreads) * 8) {
-    const Bf16x8 values = load_bf16x8(row + index);
+    const Bf16x8 values = load_bf16x8(arow + index);
 #pragma unroll
     for (int element = 0; element < 8; ++element) {
       const __mt_bfloat16 value = values.values[element];
@@ -525,7 +586,7 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
       atomicAdd(&histogram[ordered_key(value) >> 8], 1);
     }
   }
-  for (int64_t index = aligned_width + tid; index < row_width;
+  for (int64_t index = tail_start + tid; index < row_width;
        index += kThreads) {
     const __mt_bfloat16 value = row[index];
     const uint16_t raw = raw_bits(value);
@@ -537,12 +598,24 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
   __syncthreads();
 
   const int hi = threshold_hi;
+  for (int64_t index = tid; index < head; index += kThreads) {
+    const uint16_t key = ordered_key(row[index]);
+    const int key_hi = key >> 8;
+    if (key_hi > hi) {
+      const int position = atomicAdd(&output_count, 1);
+      if (position < topk)
+        store_topk_result(indices, row_values, return_value, position, index,
+                          row[index]);
+    } else if (key_hi == hi) {
+      atomicAdd(&histogram[key & 0xFF], 1);
+    }
+  }
   for (int64_t index = static_cast<int64_t>(tid) * 8;
        index < aligned_width; index += static_cast<int64_t>(kThreads) * 8) {
-    const Bf16x8 values = load_bf16x8(row + index);
+    const Bf16x8 values = load_bf16x8(arow + index);
 #pragma unroll
     for (int element = 0; element < 8; ++element) {
-      const int64_t element_index = index + element;
+      const int64_t element_index = head + index + element;
       const uint16_t key = ordered_key(values.values[element]);
       const int key_hi = key >> 8;
       if (key_hi > hi) {
@@ -555,7 +628,7 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
       }
     }
   }
-  for (int64_t index = aligned_width + tid; index < row_width;
+  for (int64_t index = tail_start + tid; index < row_width;
        index += kThreads) {
     const uint16_t key = ordered_key(row[index]);
     const int key_hi = key >> 8;
@@ -573,12 +646,28 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
   __syncthreads();
 
   const int lo = threshold_lo;
+  for (int64_t index = tid; index < head; index += kThreads) {
+    const uint16_t key = ordered_key(row[index]);
+    if ((key >> 8) != hi) continue;
+    const int key_lo = key & 0xFF;
+    if (key_lo > lo) {
+      const int position = atomicAdd(&output_count, 1);
+      if (position < topk)
+        store_topk_result(indices, row_values, return_value, position, index,
+                          row[index]);
+    } else if (key_lo == lo) {
+      const int previous = atomicAdd(&remain_lo, -1);
+      if (previous > 0)
+        store_topk_result(indices, row_values, return_value, topk - previous,
+                          index, row[index]);
+    }
+  }
   for (int64_t index = static_cast<int64_t>(tid) * 8;
        index < aligned_width; index += static_cast<int64_t>(kThreads) * 8) {
-    const Bf16x8 values = load_bf16x8(row + index);
+    const Bf16x8 values = load_bf16x8(arow + index);
 #pragma unroll
     for (int element = 0; element < 8; ++element) {
-      const int64_t element_index = index + element;
+      const int64_t element_index = head + index + element;
       const uint16_t key = ordered_key(values.values[element]);
       if ((key >> 8) != hi) continue;
       const int key_lo = key & 0xFF;
@@ -596,7 +685,7 @@ void topk_bf16_kernel(const __mt_bfloat16* __restrict__ input,
       }
     }
   }
-  for (int64_t index = aligned_width + tid; index < row_width;
+  for (int64_t index = tail_start + tid; index < row_width;
        index += kThreads) {
     const uint16_t key = ordered_key(row[index]);
     if ((key >> 8) != hi) continue;
@@ -648,7 +737,7 @@ void topk_bf16_compact12_kernel(
     int64_t output_stride, __mt_bfloat16* __restrict__ values,
     int64_t value_stride, const int* __restrict__ end_ptr,
     OutIndexT idx_fill, __mt_bfloat16 value_fill, int topk,
-    bool return_value) {
+    bool return_value, const int* __restrict__ begin_ptr = nullptr) {
   constexpr int kRadix12 = 4096;
   __shared__ int histogram[kRadix12];
   __shared__ int candidate_indices[kCandidateCapacity];
@@ -664,11 +753,12 @@ void topk_bf16_compact12_kernel(
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
   const __mt_bfloat16* row =
-      input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   __mt_bfloat16* row_values =
@@ -702,13 +792,19 @@ void topk_bf16_compact12_kernel(
   }
   __syncthreads();
 
-  const int64_t nvec = row_width >> 3;
-  const int64_t aligned_width = nvec << 3;
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
+  const int64_t head = align_head_elems<8>(row, row_width);
+  const int head_i = static_cast<int>(head);
+  const __mt_bfloat16* arow = row + head;
+  const int64_t nvec = (row_width - head) >> 3;
+  const int64_t tail_start = head + (nvec << 3);
   uint32_t max_abs = 0u;
-  if (row_is_aligned) {
-    const Bf16x8* vp = reinterpret_cast<const Bf16x8*>(row);
+  for (int64_t index = tid; index < head; index += kThreads) {
+    const uint16_t raw = raw_bits(row[index]);
+    max_abs = u32_max(max_abs, raw & 0x7FFFu);
+    atomicAdd(&histogram[ordered_key_from_bits(raw) >> 4], 1);
+  }
+  {
+    const Bf16x8* vp = reinterpret_cast<const Bf16x8*>(arow);
     int64_t v = tid;
     for (; v + kThreads < nvec; v += 2 * kThreads) {
       const Bf16x8 a = vp[v];
@@ -731,18 +827,12 @@ void topk_bf16_compact12_kernel(
         atomicAdd(&histogram[ordered_key_from_bits(raw) >> 4], 1);
       }
     }
-    for (int64_t index = aligned_width + tid; index < row_width;
-         index += kThreads) {
-      const uint16_t raw = raw_bits(row[index]);
-      max_abs = u32_max(max_abs, raw & 0x7FFFu);
-      atomicAdd(&histogram[ordered_key_from_bits(raw) >> 4], 1);
-    }
-  } else {
-    for (int64_t index = tid; index < row_width; index += kThreads) {
-      const uint16_t raw = raw_bits(row[index]);
-      max_abs = u32_max(max_abs, raw & 0x7FFFu);
-      atomicAdd(&histogram[ordered_key_from_bits(raw) >> 4], 1);
-    }
+  }
+  for (int64_t index = tail_start + tid; index < row_width;
+       index += kThreads) {
+    const uint16_t raw = raw_bits(row[index]);
+    max_abs = u32_max(max_abs, raw & 0x7FFFu);
+    atomicAdd(&histogram[ordered_key_from_bits(raw) >> 4], 1);
   }
   if (max_abs > 0x7F80u) atomicAdd(&nan_count, 1);
   __syncthreads();
@@ -756,9 +846,15 @@ void topk_bf16_compact12_kernel(
     histogram[bin] = 0;
   __syncthreads();
 
-  if (row_is_aligned) {
+  {
     const uint16_t p12 = static_cast<uint16_t>(threshold12);
-    const Bf16x8* vp = reinterpret_cast<const Bf16x8*>(row);
+    for (int64_t index = tid; index < head; index += kThreads)
+      compact_bf16_top12(
+          row[index], static_cast<int>(index), indices, row_values,
+          return_value, topk, p12, histogram,
+          &output_count, &candidate_count, candidate_indices,
+          kCandidateCapacity);
+    const Bf16x8* vp = reinterpret_cast<const Bf16x8*>(arow);
     const int64_t full_iters = (nvec / kThreads) * kThreads;
     for (int64_t base_v = 0; base_v < full_iters; base_v += kThreads) {
       const int64_t v = base_v + tid;
@@ -771,7 +867,7 @@ void topk_bf16_compact12_kernel(
         any_hit = any_hit || ((keys[item] >> 4) >= p12);
       }
       if (__ballot_sync(0xFFFFFFFFu, any_hit) == 0u) continue;
-      const int base_col = static_cast<int>(v << 3);
+      const int base_col = head_i + static_cast<int>(v << 3);
 #pragma unroll
       for (int item = 0; item < 8; ++item) {
         const uint16_t prefix12 = keys[item] >> 4;
@@ -790,7 +886,7 @@ void topk_bf16_compact12_kernel(
     }
     for (int64_t v = full_iters + tid; v < nvec; v += kThreads) {
       const Bf16x8 values8 = vp[v];
-      const int base_col = static_cast<int>(v << 3);
+      const int base_col = head_i + static_cast<int>(v << 3);
 #pragma unroll
       for (int item = 0; item < 8; ++item)
         compact_bf16_top12(
@@ -798,18 +894,11 @@ void topk_bf16_compact12_kernel(
             row_values, return_value, topk, p12, histogram, &output_count,
             &candidate_count, candidate_indices, kCandidateCapacity);
     }
-    for (int64_t index = aligned_width + tid; index < row_width;
+    for (int64_t index = tail_start + tid; index < row_width;
          index += kThreads)
       compact_bf16_top12(
           row[index], static_cast<int>(index), indices, row_values,
           return_value, topk, p12, histogram,
-          &output_count, &candidate_count, candidate_indices,
-          kCandidateCapacity);
-  } else {
-    for (int64_t index = tid; index < row_width; index += kThreads)
-      compact_bf16_top12(
-          row[index], static_cast<int>(index), indices, row_values,
-          return_value, topk, static_cast<uint16_t>(threshold12), histogram,
           &output_count, &candidate_count, candidate_indices,
           kCandidateCapacity);
   }
@@ -1507,160 +1596,284 @@ void launch_topk_bf16_compact12_typed(
     int threads, int64_t width, int64_t input_stride, int64_t output_stride,
     __mt_bfloat16* values, int64_t value_stride, const int* end_ptr,
     OutIndexT idx_fill, __mt_bfloat16 value_fill, int topk,
-    bool return_value, musaStream_t stream) {
+    bool return_value, musaStream_t stream,
+    const int* begin_ptr = nullptr) {
   if (rows <= 1024) {
     if (threads == 1024)
       topk_bf16_compact12_kernel<1024, 4096, OutIndexT>
           <<<rows, 1024, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride,
               values, value_stride, end_ptr, idx_fill, value_fill, topk,
-              return_value);
+              return_value, begin_ptr);
     else
       topk_bf16_compact12_kernel<512, 4096, OutIndexT>
           <<<rows, 512, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride,
               values, value_stride, end_ptr, idx_fill, value_fill, topk,
-              return_value);
+              return_value, begin_ptr);
   } else {
     topk_bf16_compact12_kernel<256, 1024, OutIndexT>
         <<<rows, 256, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
   }
 }
 
-template <int kThreads>
-__device__ __forceinline__ void sample_scan_2048(const int* s_hist, int wanted,
+template <int kThreads, int kBins>
+__device__ __forceinline__ void sample_scan_bins(const int* s_hist, int wanted,
                                                  int* s_piv, int* s_rem,
                                                  int* s_warp) {
-  constexpr int kBins = 2048;
-  constexpr int kItems = kBins / kThreads;
+  static_assert(kBins % kThreads == 0 || kThreads % kBins == 0,
+                "kBins and kThreads must be power-of-two compatible");
   constexpr int kWarps = kThreads >> 5;
   const int t = static_cast<int>(threadIdx.x);
-  int bins[kItems];
-  int lane_sum = 0;
+  if constexpr (kBins >= kThreads) {
+    constexpr int kItems = kBins / kThreads;
+    int bins[kItems];
+    int lane_sum = 0;
 #pragma unroll
-  for (int j = 0; j < kItems; ++j) {
-    bins[j] = s_hist[t * kItems + j];
-    lane_sum += bins[j];
-  }
-  int x = lane_sum;
-#pragma unroll
-  for (int off = 1; off < 32; off <<= 1) {
-    const int y = __shfl_up_sync(0xFFFFFFFFu, x, off);
-    if ((t & 31) >= off) x += y;
-  }
-  if ((t & 31) == 31) s_warp[t >> 5] = x;
-  __syncthreads();
-  if (t < 32) {
-    int y = (t < kWarps) ? s_warp[t] : 0;
+    for (int j = 0; j < kItems; ++j) {
+      bins[j] = s_hist[t * kItems + j];
+      lane_sum += bins[j];
+    }
+    int x = lane_sum;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
-      const int z = __shfl_up_sync(0xFFFFFFFFu, y, off);
-      if (t >= off) y += z;
+      const int y = __shfl_up_sync(0xFFFFFFFFu, x, off);
+      if ((t & 31) >= off) x += y;
     }
-    if (t < kWarps) s_warp[t] = y;
-  }
-  __syncthreads();
-  const int prefix = ((t >> 5) ? s_warp[(t >> 5) - 1] : 0) + x;
-  const int total = s_warp[kWarps - 1];
-  const int target = total - wanted;
-  if (target <= 0) {
-    if (t == 0) {
-      *s_piv = 0;
-      *s_rem = wanted - (total - bins[0]);
-    }
-  } else {
-    const int base = prefix - lane_sum;
-    if (target > base && target <= prefix) {
-      int running = base;
+    if ((t & 31) == 31) s_warp[t >> 5] = x;
+    __syncthreads();
+    if (t < 32) {
+      int y = (t < kWarps) ? s_warp[t] : 0;
 #pragma unroll
-      for (int j = 0; j < kItems; ++j) {
-        running += bins[j];
-        if (running >= target) {
-          *s_piv = t * kItems + j;
-          *s_rem = running - target;
-          break;
+      for (int off = 1; off < 32; off <<= 1) {
+        const int z = __shfl_up_sync(0xFFFFFFFFu, y, off);
+        if (t >= off) y += z;
+      }
+      if (t < kWarps) s_warp[t] = y;
+    }
+    __syncthreads();
+    const int prefix = ((t >> 5) ? s_warp[(t >> 5) - 1] : 0) + x;
+    const int total = s_warp[kWarps - 1];
+    const int target = total - wanted;
+    if (target <= 0) {
+      if (t == 0) {
+        *s_piv = 0;
+        *s_rem = wanted - (total - bins[0]);
+      }
+    } else {
+      const int base = prefix - lane_sum;
+      if (target > base && target <= prefix) {
+        int running = base;
+#pragma unroll
+        for (int j = 0; j < kItems; ++j) {
+          running += bins[j];
+          if (running >= target) {
+            *s_piv = t * kItems + j;
+            *s_rem = running - target;
+            break;
+          }
         }
       }
     }
+  } else {
+    const int lane_sum = (t < kBins) ? s_hist[t] : 0;
+    int x = lane_sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int y = __shfl_up_sync(0xFFFFFFFFu, x, off);
+      if ((t & 31) >= off) x += y;
+    }
+    if ((t & 31) == 31) s_warp[t >> 5] = x;
+    __syncthreads();
+    if (t < 32) {
+      int y = (t < kWarps) ? s_warp[t] : 0;
+#pragma unroll
+      for (int off = 1; off < 32; off <<= 1) {
+        const int z = __shfl_up_sync(0xFFFFFFFFu, y, off);
+        if (t >= off) y += z;
+      }
+      if (t < kWarps) s_warp[t] = y;
+    }
+    __syncthreads();
+    const int prefix = ((t >> 5) ? s_warp[(t >> 5) - 1] : 0) + x;
+    const int total = s_warp[kWarps - 1];
+    const int target = total - wanted;
+    if (target <= 0) {
+      if (t == 0) {
+        *s_piv = 0;
+        *s_rem = wanted - (total - lane_sum);
+      }
+    } else {
+      const int base = prefix - lane_sum;
+      if (t < kBins && target > base && target <= prefix) {
+        *s_piv = t;
+        *s_rem = prefix - target;
+      }
+    }
   }
   __syncthreads();
 }
 
-template <bool kPositivePivot, int kThreads, int kCandCap>
-__device__ __forceinline__ void scan_bf16_survivors_idx_only(
+template <bool kNormalPosPivot, int kThreads, int kPrivSlots, int kOverflowCap>
+__device__ __forceinline__ int scan_bf16_survivors_v6(
     const __mt_bfloat16* __restrict__ row, int64_t row_width,
-    uint16_t sample_pivot, int* __restrict__ cand_indices, int* cand_count,
-    int* nan_count) {
+    uint16_t sample_pivot, uint2* __restrict__ cand,
+    int* overflow_count, int* nan_count) {
+  constexpr int kPrivTotal = kPrivSlots * kThreads;
+  constexpr int kLimitSlots = kPrivSlots - 4;
+  constexpr int kLimitIdx = kLimitSlots * kThreads;
   const int tid = static_cast<int>(threadIdx.x);
-  uint32_t max_abs = 0u;
-  const int32_t pos_thresh = static_cast<int32_t>(sample_pivot & 0x7FFFu);
+  const __mt_bfloat16 bf_thresh = bf16_from_ordered_key(sample_pivot);
+  int my_idx = tid;
 
-  auto process_half = [&](uint32_t raw32, int col) {
-    const uint16_t raw = static_cast<uint16_t>(raw32);
-    max_abs = u32_max(max_abs, raw32 & 0x7FFFu);
-    bool hit;
-    if constexpr (kPositivePivot) {
-      hit = static_cast<int32_t>(static_cast<int16_t>(raw)) >= pos_thresh;
+  auto store_slow = [&](int col, uint16_t raw_u16) {
+    if (my_idx < kPrivTotal) {
+      cand[my_idx] = make_uint2(static_cast<uint32_t>(col), raw_u16);
+      my_idx += kThreads;
     } else {
-      hit = ordered_key_from_bits(raw) >= sample_pivot;
-    }
-    if (hit) {
-      const int slot = atomicAdd(cand_count, 1);
-      if (slot < kCandCap) cand_indices[slot] = col;
-    }
-  };
-
-  auto process_uint4 = [&](uint4 w, int base_col) {
-    process_half(w.x & 0xFFFFu, base_col + 0);
-    process_half(w.x >> 16, base_col + 1);
-    process_half(w.y & 0xFFFFu, base_col + 2);
-    process_half(w.y >> 16, base_col + 3);
-    process_half(w.z & 0xFFFFu, base_col + 4);
-    process_half(w.z >> 16, base_col + 5);
-    process_half(w.w & 0xFFFFu, base_col + 6);
-    process_half(w.w >> 16, base_col + 7);
-  };
-
-  const int64_t nvec = row_width >> 3;
-  const int64_t aligned_width = nvec << 3;
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    const uint4* vp = reinterpret_cast<const uint4*>(row);
-    const int64_t unroll_end = (nvec / (2 * kThreads)) * (2 * kThreads);
-    for (int64_t base_v = 0; base_v < unroll_end; base_v += 2 * kThreads) {
-      const uint4 w0 = vp[base_v + tid];
-      const uint4 w1 = vp[base_v + kThreads + tid];
-      process_uint4(w0, static_cast<int>((base_v + tid) << 3));
-      process_uint4(w1, static_cast<int>((base_v + kThreads + tid) << 3));
-    }
-    for (int64_t v = unroll_end + tid; v < nvec; v += kThreads) {
-      process_uint4(vp[v], static_cast<int>(v << 3));
-    }
-    for (int64_t i = aligned_width + tid; i < row_width; i += kThreads) {
-      const uint16_t raw = raw_bits(row[i]);
-      max_abs = u32_max(max_abs, raw & 0x7FFFu);
-      if (ordered_key_from_bits(raw) >= sample_pivot) {
-        const int slot = atomicAdd(cand_count, 1);
-        if (slot < kCandCap) cand_indices[slot] = static_cast<int>(i);
+      const int slot = atomicAdd(overflow_count, 1);
+      if (slot < kOverflowCap) {
+        cand[kPrivTotal + slot] =
+            make_uint2(static_cast<uint32_t>(col), raw_u16);
       }
+    }
+  };
+
+  auto drain_if_needed = [&]() {
+    if (__builtin_expect(my_idx > kLimitIdx + tid, 0)) {
+      const int excess = (my_idx - kLimitIdx - tid) / kThreads;
+      const int base = atomicAdd(overflow_count, excess);
+      for (int e = 0; e < excess; ++e) {
+        my_idx -= kThreads;
+        if (base + e < kOverflowCap) cand[kPrivTotal + base + e] = cand[my_idx];
+      }
+    }
+  };
+
+  const int head_i = static_cast<int>(align_head_elems<8>(row, row_width));
+  const int row_w = static_cast<int>(row_width);
+  uint32_t scalar_max_abs = 0u;
+  for (int i = tid; i < head_i; i += kThreads) {
+    const uint16_t raw = raw_bits(row[i]);
+    scalar_max_abs = u32_max(scalar_max_abs, raw & 0x7FFFu);
+    const uint16_t key = ordered_key_from_bits(raw);
+    if (key >= sample_pivot) store_slow(i, raw);
+  }
+  drain_if_needed();
+
+  const __mt_bfloat16* arow = row + head_i;
+  const int nvec = (row_w - head_i) >> 3;
+  const int tail_start = head_i + (nvec << 3);
+  const uint4* vp = reinterpret_cast<const uint4*>(arow);
+
+  if constexpr (kNormalPosPivot) {
+    __mt_bfloat162 acc0 = __bfloat162bfloat162(__float2bfloat16(0.0f));
+    __mt_bfloat162 acc1 = acc0;
+
+    for (int v = tid; v < nvec; v += kThreads) {
+      const uint4 w = __ldg(vp + v);
+      const __mt_bfloat162 a = *reinterpret_cast<const __mt_bfloat162*>(&w.x);
+      const __mt_bfloat162 b = *reinterpret_cast<const __mt_bfloat162*>(&w.y);
+      const __mt_bfloat162 c = *reinterpret_cast<const __mt_bfloat162*>(&w.z);
+      const __mt_bfloat162 d = *reinterpret_cast<const __mt_bfloat162*>(&w.w);
+      acc0 = __hfma2(a, b, acc0);
+      acc1 = __hfma2(c, d, acc1);
+      const __mt_bfloat162 mab = __hmax2(a, b);
+      const __mt_bfloat162 mcd = __hmax2(c, d);
+      const __mt_bfloat162 m = __hmax2(mab, mcd);
+      if (__hge(__hmax(m.x, m.y), bf_thresh)) {
+        const uint32_t base_col = static_cast<uint32_t>(head_i + (v << 3));
+        if (__hge(__hmax(mab.x, mab.y), bf_thresh)) {
+          if (__hge(a.x, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 0, w.x);
+            my_idx += kThreads;
+          }
+          if (__hge(a.y, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 1, w.x >> 16);
+            my_idx += kThreads;
+          }
+          if (__hge(b.x, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 2, w.y);
+            my_idx += kThreads;
+          }
+          if (__hge(b.y, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 3, w.y >> 16);
+            my_idx += kThreads;
+          }
+          drain_if_needed();
+        }
+        if (__hge(__hmax(mcd.x, mcd.y), bf_thresh)) {
+          if (__hge(c.x, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 4, w.z);
+            my_idx += kThreads;
+          }
+          if (__hge(c.y, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 5, w.z >> 16);
+            my_idx += kThreads;
+          }
+          if (__hge(d.x, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 6, w.w);
+            my_idx += kThreads;
+          }
+          if (__hge(d.y, bf_thresh)) {
+            cand[my_idx] = make_uint2(base_col + 7, w.w >> 16);
+            my_idx += kThreads;
+          }
+          drain_if_needed();
+        }
+      }
+    }
+    const __mt_bfloat162 acc_s = __hadd2(acc0, acc1);
+    if (is_nan_key(raw_bits(acc_s.x)) || is_nan_key(raw_bits(acc_s.y))) {
+      uint32_t exact_max_abs = 0u;
+      for (int v = tid; v < nvec; v += kThreads) {
+        const uint4 w = __ldg(vp + v);
+        exact_max_abs = u32_max(exact_max_abs, w.x & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, (w.x >> 16) & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.y & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, (w.y >> 16) & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.z & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, (w.z >> 16) & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.w & 0x7FFFu);
+        exact_max_abs = u32_max(exact_max_abs, (w.w >> 16) & 0x7FFFu);
+      }
+      if (exact_max_abs > 0x7F80u) atomicAdd(nan_count, 1);
     }
   } else {
-    for (int64_t i = tid; i < row_width; i += kThreads) {
-      const uint16_t raw = raw_bits(row[i]);
-      max_abs = u32_max(max_abs, raw & 0x7FFFu);
-      if (ordered_key_from_bits(raw) >= sample_pivot) {
-        const int slot = atomicAdd(cand_count, 1);
-        if (slot < kCandCap) cand_indices[slot] = static_cast<int>(i);
-      }
+    auto process_half_gen = [&](uint32_t raw32, int col) {
+      const uint16_t raw = static_cast<uint16_t>(raw32);
+      scalar_max_abs = u32_max(scalar_max_abs, raw32 & 0x7FFFu);
+      const uint16_t key = ordered_key_from_bits(raw);
+      if (key >= sample_pivot) store_slow(col, raw);
+    };
+    for (int v = tid; v < nvec; v += kThreads) {
+      const uint4 w = __ldg(vp + v);
+      const int base_col = head_i + (v << 3);
+      process_half_gen(w.x & 0xFFFFu, base_col + 0);
+      process_half_gen(w.x >> 16, base_col + 1);
+      process_half_gen(w.y & 0xFFFFu, base_col + 2);
+      process_half_gen(w.y >> 16, base_col + 3);
+      process_half_gen(w.z & 0xFFFFu, base_col + 4);
+      process_half_gen(w.z >> 16, base_col + 5);
+      process_half_gen(w.w & 0xFFFFu, base_col + 6);
+      process_half_gen(w.w >> 16, base_col + 7);
     }
   }
-  if (max_abs > 0x7F80u) atomicAdd(nan_count, 1);
+
+  for (int i = tail_start + tid; i < row_w; i += kThreads) {
+    const uint16_t raw = raw_bits(row[i]);
+    scalar_max_abs = u32_max(scalar_max_abs, raw & 0x7FFFu);
+    const uint16_t key = ordered_key_from_bits(raw);
+    if (key >= sample_pivot) store_slow(i, raw);
+  }
+  if (scalar_max_abs > 0x7F80u) atomicAdd(nan_count, 1);
+  return (my_idx - tid) / kThreads;
 }
 
-template <int kThreads, int kCandCap, typename OutIndexT>
+template <int kThreads, int kPrivSlots, int kOverflowCap, typename OutIndexT>
 __global__ __launch_bounds__(
     kThreads,
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 320
@@ -1674,16 +1887,29 @@ void topk_bf16_sample_survivor_gen_kernel(
     int64_t width, int64_t input_stride, int64_t output_stride,
     __mt_bfloat16* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill,
-    __mt_bfloat16 value_fill, int topk, bool return_value) {
-  constexpr int kHistCopies = 2;
-  constexpr int kDeltaBins = 2048;
-  __shared__ int cand_indices[kCandCap];
-  __shared__ int hist[kDeltaBins];
+    __mt_bfloat16 value_fill, int topk, bool return_value,
+    const int* __restrict__ begin_ptr = nullptr) {
+#if !defined(__MUSA_ARCH__) || __MUSA_ARCH__ < 320
+  if (threadIdx.x == 0) {
+    output[static_cast<int64_t>(blockIdx.x) * output_stride] =
+        static_cast<OutIndexT>(kSampleFallbackSentinel);
+  }
+  return;
+#else
+  constexpr int kHistCopies = 4;
+  constexpr int kDeltaBins = 512;
+  constexpr int kStep3Copies = 2;
+  constexpr int kPrivTotal = kPrivSlots * kThreads;
+  constexpr int kCandCap = kPrivTotal + kOverflowCap;
+  static_assert(kPrivSlots >= 6, "invalid private/overflow SMEM partition");
+  __shared__ uint2 cand[kCandCap];
+  __shared__ int hist[kDeltaBins * kStep3Copies];
   __shared__ int warp_sums[32];
   __shared__ int s_piv_hi;
   __shared__ int s_piv_lo;
   __shared__ int s_rem;
   __shared__ int s_cand_count;
+  __shared__ int s_overflow_count;
   __shared__ int s_output_count;
   __shared__ int s_nan_count;
 
@@ -1691,12 +1917,14 @@ void topk_bf16_sample_survivor_gen_kernel(
   const int lane = tid & 31;
   const uint32_t lanes_before = (1u << lane) - 1u;
   const int copy = tid & (kHistCopies - 1);
+  const int step3_copy = tid & (kStep3Copies - 1);
   const int row_index = static_cast<int>(blockIdx.x);
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
   const __mt_bfloat16* row =
-      input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   __mt_bfloat16* row_values =
@@ -1720,11 +1948,11 @@ void topk_bf16_sample_survivor_gen_kernel(
     return;
   }
 
-  // Alias sample_keys over candidate indices SMEM (disjoint lifetimes).
+  // Alias sample_keys over cand SMEM (disjoint lifetimes).
   constexpr int kBlockElems = 256;
   const int num_blocks =
-      (kCandCap >= 4096)
-          ? ((row_width <= 32768) ? 6 : ((row_width <= 65536) ? 8 : 12))
+      (topk > 512)
+          ? ((row_width <= 32768) ? 6 : ((row_width <= 65536) ? 10 : 16))
           : ((row_width <= 32768) ? 4 : ((row_width <= 65536) ? 8 : 12));
   const int S = num_blocks * kBlockElems;
   const int target_full =
@@ -1736,35 +1964,32 @@ void topk_bf16_sample_survivor_gen_kernel(
   if (sample_wanted < 1) sample_wanted = 1;
   if (sample_wanted > S) sample_wanted = S;
 
-  uint16_t* sample_keys = reinterpret_cast<uint16_t*>(cand_indices);
+  uint16_t* sample_keys = reinterpret_cast<uint16_t*>(cand);
   for (int b = tid; b < 256 * kHistCopies; b += kThreads) hist[b] = 0;
   __syncthreads();
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    const uint4* vp = reinterpret_cast<const uint4*>(row);
-    const int64_t nvec = row_width >> 3;
+  {
+    const int64_t head = align_head_elems<8>(row, row_width);
+    const uint4* vp = reinterpret_cast<const uint4*>(row + head);
+    const int64_t nvec = (row_width - head) >> 3;
     constexpr int block_vecs = kBlockElems >> 3;
     const int total_vecs = S >> 3;
     const int64_t span_vecs = nvec - block_vecs;
+    uint4* sk_vec = reinterpret_cast<uint4*>(sample_keys);
     for (int vi = tid; vi < total_vecs; vi += kThreads) {
       const int g = vi >> 5;
       const int lv = vi & 31;
       const int64_t bstart = (static_cast<int64_t>(g) * span_vecs) / (num_blocks - 1);
-      const uint4 w = vp[bstart + lv];
-      const int dst = vi << 3;
-      const uint16_t k0 = ordered_key_from_bits(static_cast<uint16_t>(w.x & 0xFFFFu));
-      const uint16_t k1 = ordered_key_from_bits(static_cast<uint16_t>(w.x >> 16));
-      const uint16_t k2 = ordered_key_from_bits(static_cast<uint16_t>(w.y & 0xFFFFu));
-      const uint16_t k3 = ordered_key_from_bits(static_cast<uint16_t>(w.y >> 16));
-      const uint16_t k4 = ordered_key_from_bits(static_cast<uint16_t>(w.z & 0xFFFFu));
-      const uint16_t k5 = ordered_key_from_bits(static_cast<uint16_t>(w.z >> 16));
-      const uint16_t k6 = ordered_key_from_bits(static_cast<uint16_t>(w.w & 0xFFFFu));
-      const uint16_t k7 = ordered_key_from_bits(static_cast<uint16_t>(w.w >> 16));
-      sample_keys[dst + 0] = k0; sample_keys[dst + 1] = k1;
-      sample_keys[dst + 2] = k2; sample_keys[dst + 3] = k3;
-      sample_keys[dst + 4] = k4; sample_keys[dst + 5] = k5;
-      sample_keys[dst + 6] = k6; sample_keys[dst + 7] = k7;
+      const uint4 w = __ldg(vp + bstart + lv);
+      const uint32_t k0 = ordered_key_from_bits(static_cast<uint16_t>(w.x & 0xFFFFu));
+      const uint32_t k1 = ordered_key_from_bits(static_cast<uint16_t>(w.x >> 16));
+      const uint32_t k2 = ordered_key_from_bits(static_cast<uint16_t>(w.y & 0xFFFFu));
+      const uint32_t k3 = ordered_key_from_bits(static_cast<uint16_t>(w.y >> 16));
+      const uint32_t k4 = ordered_key_from_bits(static_cast<uint16_t>(w.z & 0xFFFFu));
+      const uint32_t k5 = ordered_key_from_bits(static_cast<uint16_t>(w.z >> 16));
+      const uint32_t k6 = ordered_key_from_bits(static_cast<uint16_t>(w.w & 0xFFFFu));
+      const uint32_t k7 = ordered_key_from_bits(static_cast<uint16_t>(w.w >> 16));
+      sk_vec[vi] = make_uint4(k0 | (k1 << 16), k2 | (k3 << 16),
+                              k4 | (k5 << 16), k6 | (k7 << 16));
       atomicAdd(&hist[(k0 >> 8) * kHistCopies + copy], 1);
       atomicAdd(&hist[(k1 >> 8) * kHistCopies + copy], 1);
       atomicAdd(&hist[(k2 >> 8) * kHistCopies + copy], 1);
@@ -1773,16 +1998,6 @@ void topk_bf16_sample_survivor_gen_kernel(
       atomicAdd(&hist[(k5 >> 8) * kHistCopies + copy], 1);
       atomicAdd(&hist[(k6 >> 8) * kHistCopies + copy], 1);
       atomicAdd(&hist[(k7 >> 8) * kHistCopies + copy], 1);
-    }
-  } else {
-    const int64_t span = row_width - kBlockElems;
-    for (int i = tid; i < S; i += kThreads) {
-      const int g = i >> 8;
-      const int li = i & 255;
-      const int64_t bstart = (static_cast<int64_t>(g) * span) / (num_blocks - 1);
-      const uint16_t key = ordered_key(row[bstart + li]);
-      sample_keys[i] = key;
-      atomicAdd(&hist[(key >> 8) * kHistCopies + copy], 1);
     }
   }
   __syncthreads();
@@ -1813,18 +2028,23 @@ void topk_bf16_sample_survivor_gen_kernel(
 
   if (tid == 0) {
     s_cand_count = 0;
+    s_overflow_count = 0;
     s_nan_count = 0;
   }
   __syncthreads();
-  if (sample_pivot > 0x8000u) {
-    scan_bf16_survivors_idx_only<true, kThreads, kCandCap>(
-        row, row_width, sample_pivot, cand_indices, &s_cand_count,
-        &s_nan_count);
+  int my_n = 0;
+  if (sample_pivot >= 0x8080u) {
+    my_n = scan_bf16_survivors_v6<true, kThreads, kPrivSlots, kOverflowCap>(
+        row, row_width, sample_pivot, cand, &s_overflow_count, &s_nan_count);
   } else {
-    scan_bf16_survivors_idx_only<false, kThreads, kCandCap>(
-        row, row_width, sample_pivot, cand_indices, &s_cand_count,
-        &s_nan_count);
+    my_n = scan_bf16_survivors_v6<false, kThreads, kPrivSlots, kOverflowCap>(
+        row, row_width, sample_pivot, cand, &s_overflow_count, &s_nan_count);
   }
+  int wsum = my_n;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+  if (lane == 0) atomicAdd(&s_cand_count, wsum);
   __syncthreads();
 
   if (s_nan_count > 0) {
@@ -1832,25 +2052,54 @@ void topk_bf16_sample_survivor_gen_kernel(
     return;
   }
 
-  const int cand_n = s_cand_count;
-  if (cand_n < topk || cand_n > kCandCap) {
+  const int overflow_n = s_overflow_count;
+  const int total_cand = s_cand_count + overflow_n;
+  if (total_cand < topk || overflow_n > kOverflowCap) {
     if (tid == 0) indices[0] = static_cast<OutIndexT>(kSampleFallbackSentinel);
     return;
   }
 
-  for (int b = tid; b < kDeltaBins; b += kThreads) hist[b] = 0;
+  for (int b = tid; b < kDeltaBins * kStep3Copies; b += kThreads) hist[b] = 0;
   if (tid == 0) s_output_count = 0;
   __syncthreads();
-  for (int i = tid; i < cand_n; i += kThreads) {
-    const uint32_t key = ordered_key(row[cand_indices[i]]);
-    const uint32_t d16 = key - static_cast<uint32_t>(sample_pivot);
+  for (int j = 0; j < my_n; ++j) {
+    const uint16_t raw = static_cast<uint16_t>(cand[j * kThreads + tid].y);
+    const uint32_t d16 = static_cast<uint32_t>(ordered_key_from_bits(raw)) -
+                         static_cast<uint32_t>(sample_pivot);
     const uint32_t bin = d16 < static_cast<uint32_t>(kDeltaBins - 1)
                              ? d16
                              : static_cast<uint32_t>(kDeltaBins - 1);
-    atomicAdd(&hist[bin], 1);
+    atomicAdd(&hist[bin * kStep3Copies + step3_copy], 1);
+  }
+  for (int i = tid; i < overflow_n; i += kThreads) {
+    const uint16_t raw = static_cast<uint16_t>(cand[kPrivTotal + i].y);
+    const uint32_t d16 = static_cast<uint32_t>(ordered_key_from_bits(raw)) -
+                         static_cast<uint32_t>(sample_pivot);
+    const uint32_t bin = d16 < static_cast<uint32_t>(kDeltaBins - 1)
+                             ? d16
+                             : static_cast<uint32_t>(kDeltaBins - 1);
+    atomicAdd(&hist[bin * kStep3Copies + step3_copy], 1);
   }
   __syncthreads();
-  sample_scan_2048<kThreads>(hist, topk, &s_piv_lo, &s_rem, warp_sums);
+  {
+    constexpr int kBinsPerT = (kDeltaBins + kThreads - 1) / kThreads;
+    int sums[kBinsPerT];
+#pragma unroll
+    for (int u = 0; u < kBinsPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kDeltaBins)
+        sums[u] = hist[b * kStep3Copies] + hist[b * kStep3Copies + 1];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kBinsPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kDeltaBins) hist[b] = sums[u];
+    }
+    __syncthreads();
+  }
+  sample_scan_bins<kThreads, kDeltaBins>(hist, topk, &s_piv_lo, &s_rem,
+                                         warp_sums);
   const uint32_t piv_d16 = static_cast<uint32_t>(s_piv_lo);
   const int final_rem = s_rem;
   if (piv_d16 == static_cast<uint32_t>(kDeltaBins - 1) && final_rem > 0) {
@@ -1860,20 +2109,18 @@ void topk_bf16_sample_survivor_gen_kernel(
   const uint16_t pivot_key =
       static_cast<uint16_t>(static_cast<uint32_t>(sample_pivot) + piv_d16);
 
-  const int aligned_cand = ((cand_n + kThreads - 1) / kThreads) * kThreads;
-  for (int base = 0; base < aligned_cand; base += kThreads) {
-    const int i = base + tid;
-    const bool valid = i < cand_n;
-    const int col = valid ? cand_indices[i] : 0;
-    const __mt_bfloat16 val = valid ? row[col] : __mt_bfloat16{};
-    const uint16_t key = valid ? ordered_key(val) : 0u;
+  auto emit_step = [&](bool valid, int slot_idx) {
+    const uint2 item = valid ? cand[slot_idx] : make_uint2(0u, 0u);
+    const uint16_t raw = static_cast<uint16_t>(item.y);
+    const uint16_t key = valid ? ordered_key_from_bits(raw) : 0u;
     const bool is_gt = valid && (key > pivot_key);
     const bool is_eq = valid && (final_rem > 0) && (key == pivot_key);
     const uint32_t gt_mask = __ballot_sync(0xFFFFFFFFu, is_gt);
     if (gt_mask != 0u) {
       const int pos = warp_reserve(&s_output_count, gt_mask, lanes_before);
       if (is_gt && pos < topk) {
-        store_topk_result(indices, row_values, return_value, pos, col, val);
+        indices[pos] = static_cast<OutIndexT>(item.x);
+        if (return_value) row_values[pos] = __ushort_as_bfloat16(raw);
       }
     }
     if (final_rem > 0) {
@@ -1884,12 +2131,32 @@ void topk_bf16_sample_survivor_gen_kernel(
         base_prev = __shfl_sync(0xFFFFFFFFu, base_prev, 0);
         const int prev = base_prev - __popc(eq_mask & lanes_before);
         if (is_eq && prev > 0) {
-          store_topk_result(indices, row_values, return_value, topk - prev,
-                            col, val);
+          const int out_pos = topk - prev;
+          indices[out_pos] = static_cast<OutIndexT>(item.x);
+          if (return_value) row_values[out_pos] = __ushort_as_bfloat16(raw);
         }
       }
     }
+  };
+
+  int warp_max_n = my_n;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int other = __shfl_xor_sync(0xFFFFFFFFu, warp_max_n, off);
+    if (other > warp_max_n) warp_max_n = other;
   }
+  for (int j = 0; j < warp_max_n; ++j) {
+    const bool valid = j < my_n;
+    emit_step(valid, j * kThreads + tid);
+  }
+  if (overflow_n > 0) {
+    const int aligned_ov = ((overflow_n + kThreads - 1) / kThreads) * kThreads;
+    for (int base = 0; base < aligned_ov; base += kThreads) {
+      const int i = base + tid;
+      emit_step(i < overflow_n, kPrivTotal + i);
+    }
+  }
+#endif
 }
 
 template <typename OutIndexT>
@@ -1899,10 +2166,12 @@ void launch_topk_bf16_typed(
     __mt_bfloat16* values, int64_t value_stride, const int* end_ptr,
     OutIndexT idx_fill, __mt_bfloat16 value_fill, int topk,
     bool return_value, bool abort_when_nan_found, int num_sms,
-    int max_threads_per_sm, bool is_mp32_plus, musaStream_t stream) {
+    int max_threads_per_sm, bool is_mp32_plus, musaStream_t stream,
+    const int* begin_ptr = nullptr) {
   const bool use_short = rows <= 8 && width <= 2048 && topk <= 1024 &&
-      topk <= width && end_ptr == nullptr && input_stride == width &&
-      values == nullptr && !return_value && !abort_when_nan_found;
+      topk <= width && begin_ptr == nullptr && end_ptr == nullptr &&
+      input_stride == width && values == nullptr && !return_value &&
+      !abort_when_nan_found;
   if (use_short) {
     topk_bf16_short_kernel<OutIndexT><<<rows, 256, 0, stream>>>(
         input_ptr, output_ptr, static_cast<int>(width), input_stride,
@@ -1916,52 +2185,47 @@ void launch_topk_bf16_typed(
     const int safe_sms = num_sms > 0 ? num_sms : 1;
     if (topk <= 512) {
       if (rows <= 2 * safe_sms)
-        topk_bf16_sample_survivor_gen_kernel<1024, 3584, OutIndexT>
+        topk_bf16_sample_survivor_gen_kernel<1024, 7, 1024, OutIndexT>
             <<<rows, 1024, 0, stream>>>(
                 input_ptr, output_ptr, width, input_stride, output_stride,
                 values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
-      else if (rows <= 4 * safe_sms)
-        topk_bf16_sample_survivor_gen_kernel<512, 3584, OutIndexT>
-            <<<rows, 512, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
-      else
-        topk_bf16_sample_survivor_gen_kernel<256, 3584, OutIndexT>
+                return_value, begin_ptr);
+      else if (rows > 4 * safe_sms && width <= 32768)
+        topk_bf16_sample_survivor_gen_kernel<256, 11, 512, OutIndexT>
             <<<rows, 256, 0, stream>>>(
                 input_ptr, output_ptr, width, input_stride, output_stride,
                 values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
+                return_value, begin_ptr);
+      else
+        topk_bf16_sample_survivor_gen_kernel<512, 11, 512, OutIndexT>
+            <<<rows, 512, 0, stream>>>(
+                input_ptr, output_ptr, width, input_stride, output_stride,
+                values, value_stride, end_ptr, idx_fill, value_fill, topk,
+                return_value, begin_ptr);
     } else {
       if (rows <= 2 * safe_sms)
-        topk_bf16_sample_survivor_gen_kernel<1024, 5632, OutIndexT>
+        topk_bf16_sample_survivor_gen_kernel<1024, 10, 2048, OutIndexT>
             <<<rows, 1024, 0, stream>>>(
                 input_ptr, output_ptr, width, input_stride, output_stride,
                 values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
-      else if (rows <= 4 * safe_sms)
-        topk_bf16_sample_survivor_gen_kernel<512, 5632, OutIndexT>
+                return_value, begin_ptr);
+      else
+        topk_bf16_sample_survivor_gen_kernel<512, 13, 768, OutIndexT>
             <<<rows, 512, 0, stream>>>(
                 input_ptr, output_ptr, width, input_stride, output_stride,
                 values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
-      else
-        topk_bf16_sample_survivor_gen_kernel<256, 5632, OutIndexT>
-            <<<rows, 256, 0, stream>>>(
-                input_ptr, output_ptr, width, input_stride, output_stride,
-                values, value_stride, end_ptr, idx_fill, value_fill, topk,
-                return_value);
+                return_value, begin_ptr);
     }
     topk_bf16_compact12_kernel<256, 1024, OutIndexT, true>
         <<<rows, 256, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
     return;
   }
   const bool use_sample_survivor =
-      rows >= 512 && width >= 65536 && topk == 512 && end_ptr == nullptr &&
-      input_stride == width;
+      rows >= 512 && width >= 65536 && topk == 512 && begin_ptr == nullptr &&
+      end_ptr == nullptr && input_stride == width;
   if (use_sample_survivor) {
     const bool sample_threads_1024 = rows < 2048 && width >= 524288;
     if (sample_threads_1024)
@@ -1977,38 +2241,43 @@ void launch_topk_bf16_typed(
     topk_bf16_compact12_kernel<256, 1024, OutIndexT, true>
         <<<rows, 256, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
     return;
   }
   const bool use_compact12 =
       (is_mp32_plus && width >= 8192 && rows >= 96 && rows <= 512 &&
        compact12_topk_ok(topk)) ||
       (rows > 8 && width >= 65536 && compact12_topk_ok(topk)) ||
-      (rows == 6 && width == 16384 && topk == 512 && end_ptr == nullptr &&
-       input_stride == width);
+      (rows == 6 && width == 16384 && topk == 512 && begin_ptr == nullptr &&
+       end_ptr == nullptr && input_stride == width);
   if (use_compact12) {
     launch_topk_bf16_compact12_typed(
         input_ptr, output_ptr, rows, threads, width, input_stride,
         output_stride, values, value_stride, end_ptr, idx_fill, value_fill,
-        topk, return_value, stream);
+        topk, return_value, stream, begin_ptr);
     return;
   }
   if (threads == 1024)
     topk_bf16_kernel<1024, OutIndexT><<<rows, 1024, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else if (threads == 512)
     topk_bf16_kernel<512, OutIndexT><<<rows, 512, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else if (threads == 256)
     topk_bf16_kernel<256, OutIndexT><<<rows, 256, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else
     topk_bf16_kernel<128, OutIndexT><<<rows, 128, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
 }
 
 union F32Bits {
@@ -2081,7 +2350,8 @@ void topk_fp32_kernel(const float* __restrict__ input,
                       int64_t input_stride, int64_t output_stride,
                       float* __restrict__ values, int64_t value_stride,
                       const int* __restrict__ end_ptr, OutIndexT idx_fill,
-                      float value_fill, int topk, bool return_value) {
+                      float value_fill, int topk, bool return_value,
+                      const int* __restrict__ begin_ptr = nullptr) {
   __shared__ int histogram[kRadix];
   __shared__ int output_count;
   __shared__ int threshold[4];
@@ -2093,10 +2363,12 @@ void topk_fp32_kernel(const float* __restrict__ input,
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
-  const float* row = input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
+  const float* row =
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   float* row_values =
@@ -2586,7 +2858,8 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
     int64_t width, int64_t input_stride, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
-    int topk, bool return_value, uint32_t* s_bits, int* warp_totals) {
+    int topk, bool return_value, uint32_t* s_bits, int* warp_totals,
+    const int* __restrict__ begin_ptr = nullptr) {
   static_assert(!kParallelValuePrefix || kThreads >= kValueSortBuckets,
                 "parallel value prefix requires at least one thread per bucket");
   static_assert(
@@ -2611,10 +2884,12 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
-  const float* row = input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
+  const float* row =
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   float* row_values =
@@ -2666,14 +2941,20 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
   }
   __syncthreads();
 
+  const int64_t head = align_head_elems<4>(row, row_width);
+  const int head_i = static_cast<int>(head);
+  const float* arow = row + head;
+  const int64_t nvec = (row_width - head) >> 2;
+  const int64_t tail_start = head + (nvec << 2);
   const int64_t wide_width = row_width & ~int64_t{15};
-  const int64_t nvec = row_width >> 2;
-  const int64_t aligned_width = nvec << 2;
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
   uint32_t max_abs = 0u;
-  if (row_is_aligned) {
-    const Floatx4* vp = reinterpret_cast<const Floatx4*>(row);
+  for (int64_t index = tid; index < head; index += kThreads) {
+    const uint32_t b0 = raw_bits(row[index]);
+    max_abs = u32_max(max_abs, b0 & 0x7FFFFFFFu);
+    atomicAdd(&histogram[ordered_key_from_bits(b0) >> 20], 1);
+  }
+  {
+    const Floatx4* vp = reinterpret_cast<const Floatx4*>(arow);
     int64_t v = tid;
     for (; v + kThreads < nvec; v += 2 * kThreads) {
       const Floatx4 v0 = vp[v];
@@ -2696,18 +2977,12 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
         atomicAdd(&histogram[ordered_key_from_bits(b0) >> 20], 1);
       }
     }
-    for (int64_t index = aligned_width + tid; index < row_width;
-         index += kThreads) {
-      const uint32_t b0 = raw_bits(row[index]);
-      max_abs = u32_max(max_abs, b0 & 0x7FFFFFFFu);
-      atomicAdd(&histogram[ordered_key_from_bits(b0) >> 20], 1);
-    }
-  } else {
-    for (int64_t index = tid; index < row_width; index += kThreads) {
-      const uint32_t b0 = raw_bits(row[index]);
-      max_abs = u32_max(max_abs, b0 & 0x7FFFFFFFu);
-      atomicAdd(&histogram[ordered_key_from_bits(b0) >> 20], 1);
-    }
+  }
+  for (int64_t index = tail_start + tid; index < row_width;
+       index += kThreads) {
+    const uint32_t b0 = raw_bits(row[index]);
+    max_abs = u32_max(max_abs, b0 & 0x7FFFFFFFu);
+    atomicAdd(&histogram[ordered_key_from_bits(b0) >> 20], 1);
   }
   if (max_abs > 0x7F800000u) atomicAdd(&nan_count, 1);
   __syncthreads();
@@ -2761,9 +3036,9 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
     }
   };
 
-  if (row_is_aligned) {
-    if constexpr (kFusedBitset) {
-      const uint32_t p12 = static_cast<uint32_t>(threshold12);
+  if constexpr (kFusedBitset) {
+    const uint32_t p12 = static_cast<uint32_t>(threshold12);
+    if (head == 0) {
       for (int64_t index = static_cast<int64_t>(tid) * 16; index < wide_width;
            index += static_cast<int64_t>(kThreads) * 16) {
         const Floatx4 v0 = load_floatx4(row + index);
@@ -2802,60 +3077,83 @@ __device__ __forceinline__ void topk_fp32_compact12_impl(
            index += kThreads)
         compact_scalar(row[index], static_cast<int>(index));
     } else {
-      const uint32_t p12 = static_cast<uint32_t>(threshold12);
-      const Floatx4* vp = reinterpret_cast<const Floatx4*>(row);
-      const int64_t full_iters = (nvec / kThreads) * kThreads;
-      for (int64_t base_v = 0; base_v < full_iters; base_v += kThreads) {
-        const int64_t v = base_v + tid;
+      for (int64_t index = tid; index < head; index += kThreads)
+        compact_scalar(row[index], static_cast<int>(index));
+      const Floatx4* vp = reinterpret_cast<const Floatx4*>(arow);
+      for (int64_t v = tid; v < nvec; v += kThreads) {
         const Floatx4 x = vp[v];
-        const uint32_t k0 = ordered_key(x.values[0]);
-        const uint32_t k1 = ordered_key(x.values[1]);
-        const uint32_t k2 = ordered_key(x.values[2]);
-        const uint32_t k3 = ordered_key(x.values[3]);
-        const uint32_t pr0 = k0 >> 20;
-        const uint32_t pr1 = k1 >> 20;
-        const uint32_t pr2 = k2 >> 20;
-        const uint32_t pr3 = k3 >> 20;
-        if (__ballot_sync(0xFFFFFFFFu,
-                          pr0 >= p12 || pr1 >= p12 || pr2 >= p12 ||
-                              pr3 >= p12) == 0u) {
-          continue;
-        }
-        const int base_col = static_cast<int>(v << 2);
-        const uint32_t ks[4] = {k0, k1, k2, k3};
-        const uint32_t prs[4] = {pr0, pr1, pr2, pr3};
+        const int base_col = head_i + static_cast<int>(v << 2);
 #pragma unroll
         for (int item = 0; item < 4; ++item) {
-          if (prs[item] > p12) {
-            const int position = atomicAdd(&output_count, 1);
-            if (position < topk)
-              store_topk_result(indices, row_values, return_value, position,
-                                base_col + item, x.values[item]);
-          } else if (prs[item] == p12) {
-            atomicAdd(&histogram[(ks[item] >> 12) & 0xFFu], 1);
+          const uint32_t key = ordered_key(x.values[item]);
+          const uint32_t prefix12 = key >> 20;
+          if (prefix12 > p12) {
+            emit_strict(base_col + item, x.values[item]);
+          } else if (prefix12 == p12) {
+            atomicAdd(&histogram[(key >> 12) & 0xFFu], 1);
             const int position = atomicAdd(&candidate_count, 1);
             if (position < kCandidateCapacity)
               candidate_indices[position] = base_col + item;
           }
         }
       }
-      for (int64_t v = full_iters + tid; v < nvec; v += kThreads) {
-        const Floatx4 x = vp[v];
-        const int base_col = static_cast<int>(v << 2);
-#pragma unroll
-        for (int item = 0; item < 4; ++item) {
-          compact_fp32_top12(x.values[item], base_col + item, indices,
-                             row_values, return_value, topk, p12, histogram,
-                             &output_count, &candidate_count, candidate_indices,
-                             kCandidateCapacity);
-        }
-      }
-      for (int64_t index = aligned_width + tid; index < row_width;
+      for (int64_t index = tail_start + tid; index < row_width;
            index += kThreads)
         compact_scalar(row[index], static_cast<int>(index));
     }
   } else {
-    for (int64_t index = tid; index < row_width; index += kThreads)
+    const uint32_t p12 = static_cast<uint32_t>(threshold12);
+    for (int64_t index = tid; index < head; index += kThreads)
+      compact_scalar(row[index], static_cast<int>(index));
+    const Floatx4* vp = reinterpret_cast<const Floatx4*>(arow);
+    const int64_t full_iters = (nvec / kThreads) * kThreads;
+    for (int64_t base_v = 0; base_v < full_iters; base_v += kThreads) {
+      const int64_t v = base_v + tid;
+      const Floatx4 x = vp[v];
+      const uint32_t k0 = ordered_key(x.values[0]);
+      const uint32_t k1 = ordered_key(x.values[1]);
+      const uint32_t k2 = ordered_key(x.values[2]);
+      const uint32_t k3 = ordered_key(x.values[3]);
+      const uint32_t pr0 = k0 >> 20;
+      const uint32_t pr1 = k1 >> 20;
+      const uint32_t pr2 = k2 >> 20;
+      const uint32_t pr3 = k3 >> 20;
+      if (__ballot_sync(0xFFFFFFFFu,
+                        pr0 >= p12 || pr1 >= p12 || pr2 >= p12 ||
+                            pr3 >= p12) == 0u) {
+        continue;
+      }
+      const int base_col = head_i + static_cast<int>(v << 2);
+      const uint32_t ks[4] = {k0, k1, k2, k3};
+      const uint32_t prs[4] = {pr0, pr1, pr2, pr3};
+#pragma unroll
+      for (int item = 0; item < 4; ++item) {
+        if (prs[item] > p12) {
+          const int position = atomicAdd(&output_count, 1);
+          if (position < topk)
+            store_topk_result(indices, row_values, return_value, position,
+                              base_col + item, x.values[item]);
+        } else if (prs[item] == p12) {
+          atomicAdd(&histogram[(ks[item] >> 12) & 0xFFu], 1);
+          const int position = atomicAdd(&candidate_count, 1);
+          if (position < kCandidateCapacity)
+            candidate_indices[position] = base_col + item;
+        }
+      }
+    }
+    for (int64_t v = full_iters + tid; v < nvec; v += kThreads) {
+      const Floatx4 x = vp[v];
+      const int base_col = head_i + static_cast<int>(v << 2);
+#pragma unroll
+      for (int item = 0; item < 4; ++item) {
+        compact_fp32_top12(x.values[item], base_col + item, indices,
+                           row_values, return_value, topk, p12, histogram,
+                           &output_count, &candidate_count, candidate_indices,
+                           kCandidateCapacity);
+      }
+    }
+    for (int64_t index = tail_start + tid; index < row_width;
+         index += kThreads)
       compact_scalar(row[index], static_cast<int>(index));
   }
   __syncthreads();
@@ -2977,12 +3275,14 @@ void topk_fp32_compact12_kernel(
     int64_t width, int64_t input_stride, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
-    int topk, bool return_value) {
+    int topk, bool return_value,
+    const int* __restrict__ begin_ptr = nullptr) {
   topk_fp32_compact12_impl<kThreads, kCandidateCapacity, 0, OutIndexT,
                            kSortByValue, kSampleFallbackOnly,
                            kParallelValuePrefix>(
       input, output, width, input_stride, output_stride, values, value_stride,
-      end_ptr, idx_fill, value_fill, topk, return_value, nullptr, nullptr);
+      end_ptr, idx_fill, value_fill, topk, return_value, nullptr, nullptr,
+      begin_ptr);
 }
 
 template <int kThreads, int kCandidateCapacity, typename OutIndexT,
@@ -2992,19 +3292,21 @@ void launch_topk_fp32_compact12_typed(
     int64_t input_stride, int64_t output_stride, float* values,
     int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
     float value_fill, int topk, bool return_value, bool sort_by_value,
-    musaStream_t stream) {
+    musaStream_t stream, const int* begin_ptr = nullptr) {
   if (sort_by_value)
     topk_fp32_compact12_kernel<kThreads, kCandidateCapacity, OutIndexT,
                                kParallelValuePrefix, kSampleFallbackOnly, true>
         <<<rows, kThreads, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
   else
     topk_fp32_compact12_kernel<kThreads, kCandidateCapacity, OutIndexT,
                                kParallelValuePrefix, kSampleFallbackOnly, false>
         <<<rows, kThreads, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
 }
 
 template <int kThreads, int kBitWords>
@@ -3139,14 +3441,15 @@ template <int kThreads, int kBitWords, typename OutIndexT>
 __global__ __launch_bounds__(kThreads)
 void bitset_sort_index_output_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   alignas(16) __shared__ uint32_t s_bits[kBitWords];
   __shared__ int warp_totals[kThreads >> 5];
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
-  const int row_len = end_ptr ? end_ptr[row_index] : full_length;
-  const int clamped_len = row_len < full_length ? row_len : full_length;
+  const int clamped_len =
+      resolve_clamped_len(row_index, full_length, begin_ptr, end_ptr);
   const int valid_count = clamped_len < topk ? clamped_len : topk;
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
@@ -3178,13 +3481,14 @@ __global__ __launch_bounds__(
 void topk_fp32_compact12_fused_sort_kernel(
     const float* __restrict__ input, OutIndexT* __restrict__ output,
     int64_t width, int64_t input_stride, int64_t output_stride,
-    const int* __restrict__ end_ptr, OutIndexT idx_fill, int topk) {
+    const int* __restrict__ end_ptr, OutIndexT idx_fill, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   alignas(16) __shared__ uint32_t s_bits[kBitWords];
   __shared__ int warp_totals[kThreads >> 5];
   topk_fp32_compact12_impl<kThreads, kCandidateCapacity, kBitWords, OutIndexT,
                            false, false, false>(
       input, output, width, input_stride, output_stride, nullptr, 0, end_ptr,
-      idx_fill, 0.0f, topk, false, s_bits, warp_totals);
+      idx_fill, 0.0f, topk, false, s_bits, warp_totals, begin_ptr);
 }
 
 template <typename OutIndexT, typename First, typename... Rest>
@@ -3192,21 +3496,22 @@ bool launch_fused_bitset_dispatch(
     BitsetTierList<First, Rest...>, const float* input_ptr,
     OutIndexT* output_ptr, int rows, int64_t width, int64_t input_stride,
     int64_t output_stride, const int* end_ptr, OutIndexT idx_fill, int topk,
-    musaStream_t stream) {
+    musaStream_t stream, const int* begin_ptr = nullptr) {
   if constexpr (First::kFusedCap > 0) {
     if (width <= First::kMaxWidth) {
       topk_fp32_compact12_fused_sort_kernel<
           First::kThreads, First::kFusedCap, First::kBitWords, OutIndexT>
           <<<rows, First::kThreads, 0, stream>>>(
               input_ptr, output_ptr, width, input_stride, output_stride,
-              end_ptr, idx_fill, topk);
+              end_ptr, idx_fill, topk, begin_ptr);
       return true;
     }
   }
   if constexpr (sizeof...(Rest) > 0) {
     return launch_fused_bitset_dispatch(
         BitsetTierList<Rest...>{}, input_ptr, output_ptr, rows, width,
-        input_stride, output_stride, end_ptr, idx_fill, topk, stream);
+        input_stride, output_stride, end_ptr, idx_fill, topk, stream,
+        begin_ptr);
   }
   return false;
 }
@@ -3215,93 +3520,197 @@ template <typename OutIndexT, typename First, typename... Rest>
 bool launch_standalone_bitset_dispatch(
     BitsetTierList<First, Rest...>, OutIndexT* output_ptr, int rows,
     int64_t output_stride, const int* end_ptr, int full_length, int topk,
-    musaStream_t stream) {
+    musaStream_t stream, const int* begin_ptr = nullptr) {
   if (full_length <= First::kMaxWidth) {
     bitset_sort_index_output_kernel<First::kThreads, First::kBitWords,
                                     OutIndexT>
         <<<rows, First::kThreads, 0, stream>>>(
-            output_ptr, output_stride, end_ptr, full_length, topk);
+            output_ptr, output_stride, end_ptr, full_length, topk, begin_ptr);
     return true;
   }
   if constexpr (sizeof...(Rest) > 0) {
     return launch_standalone_bitset_dispatch(
         BitsetTierList<Rest...>{}, output_ptr, rows, output_stride, end_ptr,
-        full_length, topk, stream);
+        full_length, topk, stream, begin_ptr);
   }
   return false;
 }
 
-template <bool kPositivePivot, int kThreads, int kCandCap>
-__device__ __forceinline__ void scan_fp32_survivors_idx_only(
+template <bool kNormalPosPivot, int kThreads, int kPrivSlots, int kOverflowCap>
+__device__ __forceinline__ int scan_fp32_survivors_v6(
     const float* __restrict__ row, int64_t row_width, uint32_t sample_pivot,
-    int* __restrict__ cand_indices, int* cand_count, int* nan_count) {
+    uint2* __restrict__ cand, int* overflow_count, int* nan_count) {
+  constexpr int kPrivTotal = kPrivSlots * kThreads;
+  constexpr int kLimitSlots = kPrivSlots - 4;
+  constexpr int kLimitIdx = kLimitSlots * kThreads;
   const int tid = static_cast<int>(threadIdx.x);
-  uint32_t max_abs = 0u;
-  const int32_t pos_thresh = static_cast<int32_t>(sample_pivot & 0x7FFFFFFFu);
+  const float f_thresh = value_from_ordered_key(sample_pivot);
+  int my_idx = tid;
 
-  auto process_word = [&](uint32_t b, int col) {
-    max_abs = u32_max(max_abs, b & 0x7FFFFFFFu);
-    bool hit;
-    if constexpr (kPositivePivot) {
-      hit = static_cast<int32_t>(b) >= pos_thresh;
+  auto store_slow = [&](int col, uint32_t raw_u32) {
+    if (my_idx < kPrivTotal) {
+      cand[my_idx] = make_uint2(static_cast<uint32_t>(col), raw_u32);
+      my_idx += kThreads;
     } else {
-      hit = ordered_key_from_bits(b) >= sample_pivot;
-    }
-    if (hit) {
-      const int slot = atomicAdd(cand_count, 1);
-      if (slot < kCandCap) cand_indices[slot] = col;
-    }
-  };
-
-  auto process_uint4 = [&](uint4 w, int base_col) {
-    process_word(w.x, base_col + 0);
-    process_word(w.y, base_col + 1);
-    process_word(w.z, base_col + 2);
-    process_word(w.w, base_col + 3);
-  };
-
-  const int64_t nvec = row_width >> 2;
-  const int64_t aligned_width = nvec << 2;
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    const uint4* vp = reinterpret_cast<const uint4*>(row);
-    const int64_t unroll_end = (nvec / (4 * kThreads)) * (4 * kThreads);
-    for (int64_t base_v = 0; base_v < unroll_end; base_v += 4 * kThreads) {
-      const uint4 w0 = vp[base_v + tid];
-      const uint4 w1 = vp[base_v + kThreads + tid];
-      const uint4 w2 = vp[base_v + 2 * kThreads + tid];
-      const uint4 w3 = vp[base_v + 3 * kThreads + tid];
-      process_uint4(w0, static_cast<int>((base_v + tid) << 2));
-      process_uint4(w1, static_cast<int>((base_v + kThreads + tid) << 2));
-      process_uint4(w2, static_cast<int>((base_v + 2 * kThreads + tid) << 2));
-      process_uint4(w3, static_cast<int>((base_v + 3 * kThreads + tid) << 2));
-    }
-    for (int64_t v = unroll_end + tid; v < nvec; v += kThreads) {
-      process_uint4(vp[v], static_cast<int>(v << 2));
-    }
-    for (int64_t i = aligned_width + tid; i < row_width; i += kThreads) {
-      const uint32_t b = raw_bits(row[i]);
-      max_abs = u32_max(max_abs, b & 0x7FFFFFFFu);
-      if (ordered_key_from_bits(b) >= sample_pivot) {
-        const int slot = atomicAdd(cand_count, 1);
-        if (slot < kCandCap) cand_indices[slot] = static_cast<int>(i);
+      const int slot = atomicAdd(overflow_count, 1);
+      if (slot < kOverflowCap) {
+        cand[kPrivTotal + slot] =
+            make_uint2(static_cast<uint32_t>(col), raw_u32);
       }
+    }
+  };
+
+  auto drain_if_needed = [&]() {
+    if (__builtin_expect(my_idx > kLimitIdx + tid, 0)) {
+      const int excess = (my_idx - kLimitIdx - tid) / kThreads;
+      const int base = atomicAdd(overflow_count, excess);
+      for (int e = 0; e < excess; ++e) {
+        my_idx -= kThreads;
+        if (base + e < kOverflowCap) cand[kPrivTotal + base + e] = cand[my_idx];
+      }
+    }
+  };
+
+  const int head_i = static_cast<int>(align_head_elems<4>(row, row_width));
+  const int row_w = static_cast<int>(row_width);
+  uint32_t scalar_max_abs = 0u;
+  for (int i = tid; i < head_i; i += kThreads) {
+    const uint32_t b = raw_bits(row[i]);
+    scalar_max_abs = u32_max(scalar_max_abs, b & 0x7FFFFFFFu);
+    const uint32_t key = ordered_key_from_bits(b);
+    if (key >= sample_pivot) store_slow(i, b);
+  }
+  drain_if_needed();
+
+  const float* arow = row + head_i;
+  const int nvec = (row_w - head_i) >> 2;
+  const int tail_start = head_i + (nvec << 2);
+
+  if constexpr (kNormalPosPivot) {
+    const float4* vp = reinterpret_cast<const float4*>(arow);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+
+    const int unroll_end = (nvec / (2 * kThreads)) * (2 * kThreads);
+    for (int base_v = 0; base_v < unroll_end; base_v += 2 * kThreads) {
+      const int v0_idx = base_v + tid;
+      const int v1_idx = v0_idx + kThreads;
+      const float4 v0 = vp[v0_idx];
+      const float4 v1 = vp[v1_idx];
+      acc0 = fmaf(v0.x, v0.y, fmaf(v0.z, v0.w, acc0));
+      acc1 = fmaf(v1.x, v1.y, fmaf(v1.z, v1.w, acc1));
+      const float m0 = fmaxf(fmaxf(v0.x, v0.y), fmaxf(v0.z, v0.w));
+      const float m1 = fmaxf(fmaxf(v1.x, v1.y), fmaxf(v1.z, v1.w));
+      if (fmaxf(m0, m1) >= f_thresh) {
+        if (m0 >= f_thresh) {
+          const uint32_t c0 = static_cast<uint32_t>(head_i + (v0_idx << 2));
+          if (v0.x >= f_thresh) {
+            cand[my_idx] = make_uint2(c0 + 0, raw_bits(v0.x));
+            my_idx += kThreads;
+          }
+          if (v0.y >= f_thresh) {
+            cand[my_idx] = make_uint2(c0 + 1, raw_bits(v0.y));
+            my_idx += kThreads;
+          }
+          if (v0.z >= f_thresh) {
+            cand[my_idx] = make_uint2(c0 + 2, raw_bits(v0.z));
+            my_idx += kThreads;
+          }
+          if (v0.w >= f_thresh) {
+            cand[my_idx] = make_uint2(c0 + 3, raw_bits(v0.w));
+            my_idx += kThreads;
+          }
+          drain_if_needed();
+        }
+        if (m1 >= f_thresh) {
+          const uint32_t c1 = static_cast<uint32_t>(head_i + (v1_idx << 2));
+          if (v1.x >= f_thresh) {
+            cand[my_idx] = make_uint2(c1 + 0, raw_bits(v1.x));
+            my_idx += kThreads;
+          }
+          if (v1.y >= f_thresh) {
+            cand[my_idx] = make_uint2(c1 + 1, raw_bits(v1.y));
+            my_idx += kThreads;
+          }
+          if (v1.z >= f_thresh) {
+            cand[my_idx] = make_uint2(c1 + 2, raw_bits(v1.z));
+            my_idx += kThreads;
+          }
+          if (v1.w >= f_thresh) {
+            cand[my_idx] = make_uint2(c1 + 3, raw_bits(v1.w));
+            my_idx += kThreads;
+          }
+          drain_if_needed();
+        }
+      }
+    }
+    for (int v = unroll_end + tid; v < nvec; v += kThreads) {
+      const float4 v0 = vp[v];
+      acc0 = fmaf(v0.x, v0.y, fmaf(v0.z, v0.w, acc0));
+      const float m0 = fmaxf(fmaxf(v0.x, v0.y), fmaxf(v0.z, v0.w));
+      if (m0 >= f_thresh) {
+        const uint32_t c0 = static_cast<uint32_t>(head_i + (v << 2));
+        if (v0.x >= f_thresh) {
+          cand[my_idx] = make_uint2(c0 + 0, raw_bits(v0.x));
+          my_idx += kThreads;
+        }
+        if (v0.y >= f_thresh) {
+          cand[my_idx] = make_uint2(c0 + 1, raw_bits(v0.y));
+          my_idx += kThreads;
+        }
+        if (v0.z >= f_thresh) {
+          cand[my_idx] = make_uint2(c0 + 2, raw_bits(v0.z));
+          my_idx += kThreads;
+        }
+        if (v0.w >= f_thresh) {
+          cand[my_idx] = make_uint2(c0 + 3, raw_bits(v0.w));
+          my_idx += kThreads;
+        }
+        drain_if_needed();
+      }
+    }
+    const float acc = acc0 + acc1;
+    if (is_nan_key(raw_bits(acc))) {
+      const uint4* uvp = reinterpret_cast<const uint4*>(arow);
+      uint32_t exact_max_abs = 0u;
+      for (int v = tid; v < nvec; v += kThreads) {
+        const uint4 w = uvp[v];
+        exact_max_abs = u32_max(exact_max_abs, w.x & 0x7FFFFFFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.y & 0x7FFFFFFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.z & 0x7FFFFFFFu);
+        exact_max_abs = u32_max(exact_max_abs, w.w & 0x7FFFFFFFu);
+      }
+      if (exact_max_abs > 0x7F800000u) atomicAdd(nan_count, 1);
     }
   } else {
-    for (int64_t i = tid; i < row_width; i += kThreads) {
-      const uint32_t b = raw_bits(row[i]);
-      max_abs = u32_max(max_abs, b & 0x7FFFFFFFu);
-      if (ordered_key_from_bits(b) >= sample_pivot) {
-        const int slot = atomicAdd(cand_count, 1);
-        if (slot < kCandCap) cand_indices[slot] = static_cast<int>(i);
-      }
+    const uint4* vp = reinterpret_cast<const uint4*>(arow);
+    auto process_word_gen = [&](uint32_t b, int col) {
+      scalar_max_abs = u32_max(scalar_max_abs, b & 0x7FFFFFFFu);
+      const uint32_t key = ordered_key_from_bits(b);
+      if (key >= sample_pivot) store_slow(col, b);
+    };
+    for (int v = tid; v < nvec; v += kThreads) {
+      const uint4 w = vp[v];
+      const int base_col = head_i + (v << 2);
+      process_word_gen(w.x, base_col + 0);
+      process_word_gen(w.y, base_col + 1);
+      process_word_gen(w.z, base_col + 2);
+      process_word_gen(w.w, base_col + 3);
     }
   }
-  if (max_abs > 0x7F800000u) atomicAdd(nan_count, 1);
+
+  for (int i = tail_start + tid; i < row_w; i += kThreads) {
+    const uint32_t b = raw_bits(row[i]);
+    scalar_max_abs = u32_max(scalar_max_abs, b & 0x7FFFFFFFu);
+    const uint32_t key = ordered_key_from_bits(b);
+    if (key >= sample_pivot) store_slow(i, b);
+  }
+  if (scalar_max_abs > 0x7F800000u) atomicAdd(nan_count, 1);
+  return (my_idx - tid) / kThreads;
 }
 
-template <int kThreads, int kCandCap, typename OutIndexT, bool kSortByValue>
+template <int kThreads, int kPrivSlots, int kOverflowCap, typename OutIndexT,
+          bool kSortByValue>
 __global__ __launch_bounds__(
     kThreads,
 #if defined(__MUSA_ARCH__) && __MUSA_ARCH__ >= 320
@@ -3315,14 +3724,26 @@ void topk_fp32_sample_survivor_gen_kernel(
     int64_t width, int64_t input_stride, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
-    int topk, bool return_value) {
-  constexpr int kHistCopies = 2;
-  constexpr int kDeltaBins = 2048;
-  constexpr int kTieCap = 896;
+    int topk, bool return_value,
+    const int* __restrict__ begin_ptr = nullptr) {
+#if !defined(__MUSA_ARCH__) || __MUSA_ARCH__ < 320
+  if (threadIdx.x == 0) {
+    output[static_cast<int64_t>(blockIdx.x) * output_stride] =
+        static_cast<OutIndexT>(kSampleFallbackSentinel);
+  }
+  return;
+#else
+  constexpr int kHistCopies = 4;
+  constexpr int kDeltaBins = 512;
+  constexpr int kStep3Copies = 2;
+  constexpr int kTieCap = 384;
+  constexpr int kPrivTotal = kPrivSlots * kThreads;
+  constexpr int kCandCap = kPrivTotal + kOverflowCap;
+  static_assert(kPrivSlots >= 6, "invalid private/overflow SMEM partition");
   union SharedBuf {
     struct {
-      int indices[kCandCap];
-      int hist[kDeltaBins];
+      uint2 cand[kCandCap];
+      int hist[kDeltaBins * kStep3Copies];
       int warp_sums[32];
     } select;
     int sort_scratch[4096];
@@ -3331,6 +3752,7 @@ void topk_fp32_sample_survivor_gen_kernel(
   __shared__ int s_thresholds[4];
   __shared__ int s_rem;
   __shared__ int s_cand_count;
+  __shared__ int s_overflow_count;
   __shared__ int s_tie_count;
   __shared__ int s_output_count;
   __shared__ int s_nan_count;
@@ -3339,11 +3761,14 @@ void topk_fp32_sample_survivor_gen_kernel(
   const int lane = tid & 31;
   const uint32_t lanes_before = (1u << lane) - 1u;
   const int copy = tid & (kHistCopies - 1);
+  const int step3_copy = tid & (kStep3Copies - 1);
   const int row_index = static_cast<int>(blockIdx.x);
-  const float* row = input + static_cast<int64_t>(row_index) * input_stride;
-  int64_t row_width = end_ptr ? end_ptr[row_index] : width;
-  if (row_width < 0) row_width = 0;
-  if (row_width > width) row_width = width;
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
+  const float* row =
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
   OutIndexT* indices =
       output + static_cast<int64_t>(row_index) * output_stride;
   float* row_values =
@@ -3375,11 +3800,11 @@ void topk_fp32_sample_survivor_gen_kernel(
     return;
   }
 
-  // Alias sample_keys over candidate indices SMEM (disjoint lifetimes).
+  // Alias sample_keys over candidate SMEM (disjoint lifetimes).
   constexpr int kBlockElems = 256;
   const int num_blocks =
-      (kCandCap >= 4096)
-          ? ((row_width <= 32768) ? 6 : ((row_width <= 65536) ? 8 : 12))
+      (topk > 512)
+          ? ((row_width <= 32768) ? 6 : ((row_width <= 65536) ? 10 : 16))
           : ((row_width <= 32768) ? 4 : ((row_width <= 65536) ? 8 : 12));
   const int S = num_blocks * kBlockElems;
   const int target_full =
@@ -3391,45 +3816,31 @@ void topk_fp32_sample_survivor_gen_kernel(
   if (sample_wanted < 1) sample_wanted = 1;
   if (sample_wanted > S) sample_wanted = S;
 
-  uint32_t* sample_keys = reinterpret_cast<uint32_t*>(smem.select.indices);
+  uint32_t* sample_keys = reinterpret_cast<uint32_t*>(smem.select.cand);
   for (int b = tid; b < 256 * kHistCopies; b += kThreads) smem.select.hist[b] = 0;
   __syncthreads();
-  const bool row_is_aligned =
-      (reinterpret_cast<uintptr_t>(row) & uintptr_t{15}) == 0;
-  if (row_is_aligned) {
-    const uint4* vp = reinterpret_cast<const uint4*>(row);
-    const int64_t nvec = row_width >> 2;
+  {
+    const int64_t head = align_head_elems<4>(row, row_width);
+    const uint4* vp = reinterpret_cast<const uint4*>(row + head);
+    const int64_t nvec = (row_width - head) >> 2;
     constexpr int block_vecs = kBlockElems >> 2;
     const int total_vecs = S >> 2;
     const int64_t span_vecs = nvec - block_vecs;
+    uint4* sk_vec = reinterpret_cast<uint4*>(sample_keys);
     for (int vi = tid; vi < total_vecs; vi += kThreads) {
       const int g = vi >> 6;
       const int lv = vi & 63;
       const int64_t bstart = (static_cast<int64_t>(g) * span_vecs) / (num_blocks - 1);
       const uint4 w = vp[bstart + lv];
-      const int dst = vi << 2;
       const uint32_t k0 = ordered_key_from_bits(w.x);
       const uint32_t k1 = ordered_key_from_bits(w.y);
       const uint32_t k2 = ordered_key_from_bits(w.z);
       const uint32_t k3 = ordered_key_from_bits(w.w);
-      sample_keys[dst + 0] = k0;
-      sample_keys[dst + 1] = k1;
-      sample_keys[dst + 2] = k2;
-      sample_keys[dst + 3] = k3;
+      sk_vec[vi] = make_uint4(k0, k1, k2, k3);
       atomicAdd(&smem.select.hist[(k0 >> 24) * kHistCopies + copy], 1);
       atomicAdd(&smem.select.hist[(k1 >> 24) * kHistCopies + copy], 1);
       atomicAdd(&smem.select.hist[(k2 >> 24) * kHistCopies + copy], 1);
       atomicAdd(&smem.select.hist[(k3 >> 24) * kHistCopies + copy], 1);
-    }
-  } else {
-    const int64_t span = row_width - kBlockElems;
-    for (int i = tid; i < S; i += kThreads) {
-      const int g = i >> 8;
-      const int li = i & 255;
-      const int64_t bstart = (static_cast<int64_t>(g) * span) / (num_blocks - 1);
-      const uint32_t key = ordered_key(row[bstart + li]);
-      sample_keys[i] = key;
-      atomicAdd(&smem.select.hist[(key >> 24) * kHistCopies + copy], 1);
     }
   }
   __syncthreads();
@@ -3460,18 +3871,25 @@ void topk_fp32_sample_survivor_gen_kernel(
 
   if (tid == 0) {
     s_cand_count = 0;
+    s_overflow_count = 0;
     s_nan_count = 0;
   }
   __syncthreads();
-  if (sample_pivot > 0x80000000u) {
-    scan_fp32_survivors_idx_only<true, kThreads, kCandCap>(
-        row, row_width, sample_pivot, smem.select.indices, &s_cand_count,
+  int my_n = 0;
+  if (sample_pivot >= 0x80800000u) {
+    my_n = scan_fp32_survivors_v6<true, kThreads, kPrivSlots, kOverflowCap>(
+        row, row_width, sample_pivot, smem.select.cand, &s_overflow_count,
         &s_nan_count);
   } else {
-    scan_fp32_survivors_idx_only<false, kThreads, kCandCap>(
-        row, row_width, sample_pivot, smem.select.indices, &s_cand_count,
+    my_n = scan_fp32_survivors_v6<false, kThreads, kPrivSlots, kOverflowCap>(
+        row, row_width, sample_pivot, smem.select.cand, &s_overflow_count,
         &s_nan_count);
   }
+  int wsum = my_n;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1)
+    wsum += __shfl_xor_sync(0xFFFFFFFFu, wsum, off);
+  if (lane == 0) atomicAdd(&s_cand_count, wsum);
   __syncthreads();
 
   if (s_nan_count > 0) {
@@ -3479,29 +3897,60 @@ void topk_fp32_sample_survivor_gen_kernel(
     return;
   }
 
-  const int cand_n = s_cand_count;
-  if (cand_n < topk || cand_n > kCandCap) {
+  const int overflow_n = s_overflow_count;
+  const int total_cand = s_cand_count + overflow_n;
+  if (total_cand < topk || overflow_n > kOverflowCap) {
     if (tid == 0) indices[0] = static_cast<OutIndexT>(kSampleFallbackSentinel);
     return;
   }
 
-  for (int b = tid; b < kDeltaBins; b += kThreads) smem.select.hist[b] = 0;
+  for (int b = tid; b < kDeltaBins * kStep3Copies; b += kThreads)
+    smem.select.hist[b] = 0;
   if (tid == 0) {
     s_output_count = 0;
     s_tie_count = 0;
   }
   __syncthreads();
-  for (int i = tid; i < cand_n; i += kThreads) {
-    const uint32_t key = ordered_key(row[smem.select.indices[i]]);
+  for (int j = 0; j < my_n; ++j) {
+    const uint32_t key =
+        ordered_key_from_bits(smem.select.cand[j * kThreads + tid].y);
     const uint32_t d16 = (key >> 16) - pivot_hi16;
     const uint32_t bin = d16 < static_cast<uint32_t>(kDeltaBins - 1)
                              ? d16
                              : static_cast<uint32_t>(kDeltaBins - 1);
-    atomicAdd(&smem.select.hist[bin], 1);
+    atomicAdd(&smem.select.hist[bin * kStep3Copies + step3_copy], 1);
+  }
+  for (int i = tid; i < overflow_n; i += kThreads) {
+    const uint32_t key =
+        ordered_key_from_bits(smem.select.cand[kPrivTotal + i].y);
+    const uint32_t d16 = (key >> 16) - pivot_hi16;
+    const uint32_t bin = d16 < static_cast<uint32_t>(kDeltaBins - 1)
+                             ? d16
+                             : static_cast<uint32_t>(kDeltaBins - 1);
+    atomicAdd(&smem.select.hist[bin * kStep3Copies + step3_copy], 1);
   }
   __syncthreads();
-  sample_scan_2048<kThreads>(smem.select.hist, topk, &s_thresholds[2], &s_rem,
-                             smem.select.warp_sums);
+  {
+    constexpr int kBinsPerT = (kDeltaBins + kThreads - 1) / kThreads;
+    int sums[kBinsPerT];
+#pragma unroll
+    for (int u = 0; u < kBinsPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kDeltaBins)
+        sums[u] = smem.select.hist[b * kStep3Copies] +
+                  smem.select.hist[b * kStep3Copies + 1];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kBinsPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kDeltaBins) smem.select.hist[b] = sums[u];
+    }
+    __syncthreads();
+  }
+  sample_scan_bins<kThreads, kDeltaBins>(smem.select.hist, topk,
+                                         &s_thresholds[2], &s_rem,
+                                         smem.select.warp_sums);
   const uint32_t piv_d16 = static_cast<uint32_t>(s_thresholds[2]);
   const int rem16 = s_rem;
   if (piv_d16 == static_cast<uint32_t>(kDeltaBins - 1) && rem16 > 0) {
@@ -3510,19 +3959,15 @@ void topk_fp32_sample_survivor_gen_kernel(
   }
   const uint32_t hi16 = pivot_hi16 + piv_d16;
 
-  // Reuse dead hist[256..2047] as tie_idx[896] + tie_key[896] while hist[0..255] counts byte 1.
+  // Reuse dead hist[256..1023] as tie_idx[384] + tie_key[384] while hist[0..255] counts byte 1.
   for (int b = tid; b < 256; b += kThreads) smem.select.hist[b] = 0;
   __syncthreads();
   int* tie_idx = smem.select.hist + 256;
   uint32_t* tie_key = reinterpret_cast<uint32_t*>(smem.select.hist + 256 + kTieCap);
 
-  const int aligned_cand = ((cand_n + kThreads - 1) / kThreads) * kThreads;
-  for (int base = 0; base < aligned_cand; base += kThreads) {
-    const int i = base + tid;
-    const bool valid = i < cand_n;
-    const int col = valid ? smem.select.indices[i] : 0;
-    const float val = valid ? row[col] : 0.0f;
-    const uint32_t key = valid ? ordered_key(val) : 0u;
+  auto emit_step = [&](bool valid, int slot_idx) {
+    const uint2 item = valid ? smem.select.cand[slot_idx] : make_uint2(0u, 0u);
+    const uint32_t key = valid ? ordered_key_from_bits(item.y) : 0u;
     const uint32_t khi16 = key >> 16;
     const bool is_gt = valid && (khi16 > hi16);
     const bool is_eq = valid && (rem16 > 0) && (khi16 == hi16);
@@ -3531,16 +3976,34 @@ void topk_fp32_sample_survivor_gen_kernel(
     if (gt_mask != 0u) {
       const int pos = warp_reserve(&s_output_count, gt_mask, lanes_before);
       if (is_gt && pos < topk) {
-        store_topk_result(indices, row_values, return_value, pos, col, val);
+        indices[pos] = static_cast<OutIndexT>(item.x);
+        if (return_value) row_values[pos] = __uint_as_float(item.y);
       }
     }
     if (rem16 > 0 && is_eq) {
       atomicAdd(&smem.select.hist[(key >> 8) & 0xFFu], 1);
       const int tslot = atomicAdd(&s_tie_count, 1);
       if (tslot < kTieCap) {
-        tie_idx[tslot] = col;
+        tie_idx[tslot] = static_cast<int>(item.x);
         tie_key[tslot] = key;
       }
+    }
+  };
+
+  int warp_max_n = my_n;
+#pragma unroll
+  for (int off = 16; off > 0; off >>= 1) {
+    const int other = __shfl_xor_sync(0xFFFFFFFFu, warp_max_n, off);
+    if (other > warp_max_n) warp_max_n = other;
+  }
+  for (int j = 0; j < warp_max_n; ++j) {
+    emit_step(j < my_n, j * kThreads + tid);
+  }
+  if (overflow_n > 0) {
+    const int aligned_ov = ((overflow_n + kThreads - 1) / kThreads) * kThreads;
+    for (int base = 0; base < aligned_ov; base += kThreads) {
+      const int i = base + tid;
+      emit_step(i < overflow_n, kPrivTotal + i);
     }
   }
   __syncthreads();
@@ -3588,42 +4051,48 @@ void topk_fp32_sample_survivor_gen_kernel(
         }
       }
     } else {
-      for (int i = tid; i < cand_n; i += kThreads) {
-        const int col = smem.select.indices[i];
-        const float val = row[col];
-        const uint32_t k = ordered_key(val);
-        if ((k >> 16) != hi16) continue;
+      auto tie_pass1 = [&](int slot_idx) {
+        const uint2 item = smem.select.cand[slot_idx];
+        const uint32_t k = ordered_key_from_bits(item.y);
+        if ((k >> 16) != hi16) return;
         const uint32_t b1 = (k >> 8) & 0xFFu;
         if (b1 > t1) {
           const int pos = atomicAdd(&s_output_count, 1);
           if (pos < topk)
-            store_topk_result(indices, row_values, return_value, pos, col, val);
+            store_topk_result(indices, row_values, return_value, pos,
+                              static_cast<int>(item.x), __uint_as_float(item.y));
         } else if (rem8 > 0 && b1 == t1) {
           atomicAdd(&smem.select.hist[k & 0xFFu], 1);
         }
-      }
+      };
+      for (int j = 0; j < my_n; ++j) tie_pass1(j * kThreads + tid);
+      for (int i = tid; i < overflow_n; i += kThreads)
+        tie_pass1(kPrivTotal + i);
       __syncthreads();
       if (rem8 > 0) {
         warp_select(smem.select.hist, rem8, &s_thresholds[0], &s_rem);
         __syncthreads();
         const uint32_t t0 = static_cast<uint32_t>(s_thresholds[0]);
-        for (int i = tid; i < cand_n; i += kThreads) {
-          const int col = smem.select.indices[i];
-          const float val = row[col];
-          const uint32_t k = ordered_key(val);
-          if ((k >> 16) != hi16 || ((k >> 8) & 0xFFu) != t1) continue;
+        auto tie_pass2 = [&](int slot_idx) {
+          const uint2 item = smem.select.cand[slot_idx];
+          const uint32_t k = ordered_key_from_bits(item.y);
+          if ((k >> 16) != hi16 || ((k >> 8) & 0xFFu) != t1) return;
           const uint32_t b0 = k & 0xFFu;
           if (b0 > t0) {
             const int pos = atomicAdd(&s_output_count, 1);
             if (pos < topk)
-              store_topk_result(indices, row_values, return_value, pos, col, val);
+              store_topk_result(indices, row_values, return_value, pos,
+                                static_cast<int>(item.x), __uint_as_float(item.y));
           } else if (b0 == t0) {
             const int prev = atomicAdd(&s_rem, -1);
             if (prev > 0)
               store_topk_result(indices, row_values, return_value, topk - prev,
-                                col, val);
+                                static_cast<int>(item.x), __uint_as_float(item.y));
           }
-        }
+        };
+        for (int j = 0; j < my_n; ++j) tie_pass2(j * kThreads + tid);
+        for (int i = tid; i < overflow_n; i += kThreads)
+          tie_pass2(kPrivTotal + i);
       }
     }
   }
@@ -3635,25 +4104,30 @@ void topk_fp32_sample_survivor_gen_kernel(
           indices, row_values, topk, topk, smem.sort_scratch);
     }
   }
+#endif
 }
 
-template <int kThreads, int kCandCap, typename OutIndexT>
+template <int kThreads, int kPrivSlots, int kOverflowCap, typename OutIndexT>
 void launch_topk_fp32_sample_survivor_gen(
     const float* input_ptr, OutIndexT* output_ptr, int rows, int64_t width,
     int64_t input_stride, int64_t output_stride, float* values,
     int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
     float value_fill, int topk, bool return_value, bool sort_by_value,
-    musaStream_t stream) {
+    musaStream_t stream, const int* begin_ptr = nullptr) {
   if (sort_by_value)
-    topk_fp32_sample_survivor_gen_kernel<kThreads, kCandCap, OutIndexT, true>
+    topk_fp32_sample_survivor_gen_kernel<kThreads, kPrivSlots, kOverflowCap,
+                                         OutIndexT, true>
         <<<rows, kThreads, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
   else
-    topk_fp32_sample_survivor_gen_kernel<kThreads, kCandCap, OutIndexT, false>
+    topk_fp32_sample_survivor_gen_kernel<kThreads, kPrivSlots, kOverflowCap,
+                                         OutIndexT, false>
         <<<rows, kThreads, 0, stream>>>(
             input_ptr, output_ptr, width, input_stride, output_stride, values,
-            value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
 }
 
 template <typename OutIndexT>
@@ -3663,14 +4137,15 @@ int launch_topk_fp32_typed(
     int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
     float value_fill, int topk, bool return_value, bool sort_by_value,
     int num_sms, int max_threads_per_sm, bool is_mp32_plus, musaStream_t stream,
-    bool sort_by_index, bool supports_bitset) {
+    bool sort_by_index, bool supports_bitset,
+    const int* begin_ptr = nullptr) {
   const bool use_fused_bitset = should_use_fused_bitset(
       topk, width, rows, return_value, sort_by_value, sort_by_index,
       supports_bitset);
   if (use_fused_bitset) {
     const bool launched = launch_fused_bitset_dispatch(
         BitsetTiers{}, input_ptr, output_ptr, rows, width, input_stride,
-        output_stride, end_ptr, idx_fill, topk, stream);
+        output_stride, end_ptr, idx_fill, topk, stream, begin_ptr);
     TORCH_CHECK(launched, "width exceeds fused bitset tiers");
     return kKernelSortByIndex;
   }
@@ -3680,46 +4155,41 @@ int launch_topk_fp32_typed(
     const int safe_sms = num_sms > 0 ? num_sms : 1;
     if (topk <= 512) {
       if (rows <= 2 * safe_sms)
-        launch_topk_fp32_sample_survivor_gen<1024, 3584, OutIndexT>(
+        launch_topk_fp32_sample_survivor_gen<1024, 7, 1024, OutIndexT>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
-      else if (rows <= 4 * safe_sms)
-        launch_topk_fp32_sample_survivor_gen<512, 3584, OutIndexT>(
+            return_value, fuse_sort, stream, begin_ptr);
+      else if (rows > 4 * safe_sms && width <= 32768)
+        launch_topk_fp32_sample_survivor_gen<256, 11, 512, OutIndexT>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
       else
-        launch_topk_fp32_sample_survivor_gen<256, 3584, OutIndexT>(
+        launch_topk_fp32_sample_survivor_gen<512, 11, 512, OutIndexT>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
     } else {
       if (rows <= 2 * safe_sms)
-        launch_topk_fp32_sample_survivor_gen<1024, 5632, OutIndexT>(
+        launch_topk_fp32_sample_survivor_gen<1024, 10, 2048, OutIndexT>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
-      else if (rows <= 4 * safe_sms)
-        launch_topk_fp32_sample_survivor_gen<512, 5632, OutIndexT>(
-            input_ptr, output_ptr, rows, width, input_stride, output_stride,
-            values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
       else
-        launch_topk_fp32_sample_survivor_gen<256, 5632, OutIndexT>(
+        launch_topk_fp32_sample_survivor_gen<512, 13, 768, OutIndexT>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
     }
     launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, true>(
         input_ptr, output_ptr, rows, width, input_stride, output_stride,
         values, value_stride, end_ptr, idx_fill, value_fill, topk,
-        return_value, fuse_sort, stream);
+        return_value, fuse_sort, stream, begin_ptr);
     return fuse_sort ? kKernelSortByValue : kKernelSortNone;
   }
   const bool use_sample_survivor =
-      rows >= 256 && width >= 65536 && topk == 512 && end_ptr == nullptr &&
-      input_stride == width;
+      rows >= 256 && width >= 65536 && topk == 512 && begin_ptr == nullptr &&
+      end_ptr == nullptr && input_stride == width;
   if (use_sample_survivor) {
     if (width == 65536) {
       if (sort_by_value)
@@ -3745,7 +4215,7 @@ int launch_topk_fp32_typed(
     launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, true>(
         input_ptr, output_ptr, rows, width, input_stride, output_stride,
         values, value_stride, end_ptr, idx_fill, value_fill, topk,
-        return_value, sort_by_value, stream);
+        return_value, sort_by_value, stream, begin_ptr);
     return sort_by_value ? kKernelSortByValue : kKernelSortNone;
   }
   const int threads =
@@ -3761,36 +4231,40 @@ int launch_topk_fp32_typed(
         launch_topk_fp32_compact12_typed<1024, 4096, OutIndexT, true, false>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
       else
         launch_topk_fp32_compact12_typed<512, 4096, OutIndexT, true, false>(
             input_ptr, output_ptr, rows, width, input_stride, output_stride,
             values, value_stride, end_ptr, idx_fill, value_fill, topk,
-            return_value, fuse_sort, stream);
+            return_value, fuse_sort, stream, begin_ptr);
     } else {
       launch_topk_fp32_compact12_typed<256, 1024, OutIndexT, true, false>(
           input_ptr, output_ptr, rows, width, input_stride, output_stride,
           values, value_stride, end_ptr, idx_fill, value_fill, topk,
-          return_value, fuse_sort, stream);
+          return_value, fuse_sort, stream, begin_ptr);
     }
     return fuse_sort ? kKernelSortByValue : kKernelSortNone;
   }
   if (threads == 1024)
     topk_fp32_kernel<1024, OutIndexT><<<rows, 1024, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else if (threads == 512)
     topk_fp32_kernel<512, OutIndexT><<<rows, 512, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else if (threads == 256)
     topk_fp32_kernel<256, OutIndexT><<<rows, 256, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   else
     topk_fp32_kernel<128, OutIndexT><<<rows, 128, 0, stream>>>(
         input_ptr, output_ptr, width, input_stride, output_stride, values,
-        value_stride, end_ptr, idx_fill, value_fill, topk, return_value);
+        value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+        begin_ptr);
   return kKernelSortNone;
 }
 
@@ -4496,11 +4970,10 @@ template <typename OutIndexT>
 __global__ void output_idx_offset_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     const int* __restrict__ end_ptr, const int* __restrict__ offset_ptr,
-    int full_length, int topk) {
+    int full_length, int topk, const int* __restrict__ begin_ptr = nullptr) {
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 0) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   const int64_t offset = offset_ptr[row_index];
@@ -4515,11 +4988,13 @@ __global__ void output_idx_offset_kernel(
 
 void launch_output_idx_offset(
     at::Tensor& output, const c10::optional<at::Tensor>& end,
-    const at::Tensor& offset, int64_t full_length64) {
+    const at::Tensor& offset, int64_t full_length64,
+    const c10::optional<at::Tensor>& begin = c10::nullopt) {
   TORCH_CHECK(output.device().type() == c10::DeviceType::PrivateUse1 &&
                   offset.device() == output.device() &&
+                  (!begin.has_value() || begin->device() == output.device()) &&
                   (!end.has_value() || end->device() == output.device()),
-              "output/end/offset must be MUSA tensors on the same device");
+              "output/begin/end/offset must be MUSA tensors on the same device");
   TORCH_CHECK(output.dim() == 2 && output.stride(1) == 1 &&
                   (output.scalar_type() == at::kInt ||
                    output.scalar_type() == at::kLong),
@@ -4527,6 +5002,10 @@ void launch_output_idx_offset(
   TORCH_CHECK(offset.scalar_type() == at::kInt && offset.dim() == 1 &&
                   offset.size(0) == output.size(0) && offset.is_contiguous(),
               "offset must be contiguous int32 [batch]");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == output.size(0) && begin->is_contiguous()),
+              "begin must be contiguous int32 [batch]");
   TORCH_CHECK(!end.has_value() ||
                   (end->scalar_type() == at::kInt && end->dim() == 1 &&
                    end->size(0) == output.size(0) && end->is_contiguous()),
@@ -4537,6 +5016,7 @@ void launch_output_idx_offset(
   TORCH_CHECK(full_length64 > 0 && full_length64 < (1 << 23),
               "full_length must be in (0, 2^23)");
   const int full_length = static_cast<int>(full_length64);
+  const int* begin_ptr = begin.has_value() ? begin->data_ptr<int>() : nullptr;
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   const int* offset_ptr = offset.data_ptr<int>();
   at::musa::MUSAGuard guard(output.device());
@@ -4544,11 +5024,11 @@ void launch_output_idx_offset(
   if (output.scalar_type() == at::kInt)
     output_idx_offset_kernel<int32_t><<<rows, 256, 0, stream>>>(
         output.data_ptr<int32_t>(), output.stride(0), end_ptr, offset_ptr,
-        full_length, topk);
+        full_length, topk, begin_ptr);
   else
     output_idx_offset_kernel<int64_t><<<rows, 256, 0, stream>>>(
         output.data_ptr<int64_t>(), output.stride(0), end_ptr, offset_ptr,
-        full_length, topk);
+        full_length, topk, begin_ptr);
   C10_MUSA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -4563,7 +5043,7 @@ __global__ void sort_output_offset_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     ValueT* __restrict__ values, int64_t value_stride,
     const int* __restrict__ end_ptr, const int* __restrict__ offset_ptr,
-    int full_length, int topk) {
+    int full_length, int topk, const int* __restrict__ begin_ptr = nullptr) {
   __shared__ int keys[kTopkBuf];
   __shared__ int staged[kTopkBuf];
   __shared__ int sorted[kTopkBuf];
@@ -4575,9 +5055,8 @@ __global__ void sort_output_offset_kernel(
   const int threads = static_cast<int>(blockDim.x);
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 0) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   const int64_t offset =
@@ -4706,7 +5185,7 @@ template <typename OutIndexT, int kTopkBuf>
 static void launch_sort_output_offset_typed(
     at::Tensor& output, const c10::optional<at::Tensor>& output_value,
     const int* end_ptr, const int* offset_ptr, int full_length, int topk,
-    int threads, musaStream_t stream) {
+    int threads, musaStream_t stream, const int* begin_ptr = nullptr) {
   OutIndexT* out_ptr = output.data_ptr<OutIndexT>();
   const int64_t out_stride = output.stride(0);
   const int rows = static_cast<int>(output.size(0));
@@ -4714,29 +5193,33 @@ static void launch_sort_output_offset_typed(
     sort_output_offset_kernel<OutIndexT, int, false, kTopkBuf>
         <<<rows, threads, 0, stream>>>(
             out_ptr, out_stride, static_cast<int*>(nullptr), 0, end_ptr,
-            offset_ptr, full_length, topk);
+            offset_ptr, full_length, topk, begin_ptr);
   } else if (output_value->scalar_type() == at::kFloat) {
     sort_output_offset_kernel<OutIndexT, float, true, kTopkBuf>
         <<<rows, threads, 0, stream>>>(
             out_ptr, out_stride, output_value->data_ptr<float>(),
-            output_value->stride(0), end_ptr, offset_ptr, full_length, topk);
+            output_value->stride(0), end_ptr, offset_ptr, full_length, topk,
+            begin_ptr);
   } else {
     sort_output_offset_kernel<OutIndexT, __mt_bfloat16, true, kTopkBuf>
         <<<rows, threads, 0, stream>>>(
             out_ptr, out_stride,
             reinterpret_cast<__mt_bfloat16*>(output_value->data_ptr()),
-            output_value->stride(0), end_ptr, offset_ptr, full_length, topk);
+            output_value->stride(0), end_ptr, offset_ptr, full_length, topk,
+            begin_ptr);
   }
 }
 
 void launch_sort_output_fused(
     at::Tensor& output, const c10::optional<at::Tensor>& output_value,
     const c10::optional<at::Tensor>& end,
-    const c10::optional<at::Tensor>& offset, int64_t full_length64) {
+    const c10::optional<at::Tensor>& offset, int64_t full_length64,
+    const c10::optional<at::Tensor>& begin = c10::nullopt) {
   TORCH_CHECK(output.device().type() == c10::DeviceType::PrivateUse1 &&
+                  (!begin.has_value() || begin->device() == output.device()) &&
                   (!end.has_value() || end->device() == output.device()) &&
                   (!offset.has_value() || offset->device() == output.device()),
-              "output/end/offset must be MUSA tensors on the same device");
+              "output/begin/end/offset must be MUSA tensors on the same device");
   TORCH_CHECK(output.dim() == 2 && output.stride(1) == 1 &&
                   (output.scalar_type() == at::kInt ||
                    output.scalar_type() == at::kLong),
@@ -4748,6 +5231,10 @@ void launch_sort_output_fused(
                    (output_value->scalar_type() == at::kBFloat16 ||
                     output_value->scalar_type() == at::kFloat)),
               "output_value must be BF16/FP32 [batch, topk]");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == output.size(0) && begin->is_contiguous()),
+              "begin must be contiguous int32 [batch]");
   TORCH_CHECK(!end.has_value() ||
                   (end->scalar_type() == at::kInt && end->dim() == 1 &&
                    end->size(0) == output.size(0) && end->is_contiguous()),
@@ -4763,6 +5250,7 @@ void launch_sort_output_fused(
   TORCH_CHECK(full_length64 > 0 && full_length64 < (1 << 23),
               "full_length must be in (0, 2^23)");
   const int full_length = static_cast<int>(full_length64);
+  const int* begin_ptr = begin.has_value() ? begin->data_ptr<int>() : nullptr;
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   const int* offset_ptr = offset.has_value() ? offset->data_ptr<int>() : nullptr;
   const int threads = topk >= 512 ? 512 : (topk >= 256 ? 256 : 128);
@@ -4772,20 +5260,20 @@ void launch_sort_output_fused(
     if (topk <= 512)
       launch_sort_output_offset_typed<int32_t, 512>(
           output, output_value, end_ptr, offset_ptr, full_length, topk, threads,
-          stream);
+          stream, begin_ptr);
     else
       launch_sort_output_offset_typed<int32_t, 1024>(
           output, output_value, end_ptr, offset_ptr, full_length, topk, threads,
-          stream);
+          stream, begin_ptr);
   } else {
     if (topk <= 512)
       launch_sort_output_offset_typed<int64_t, 512>(
           output, output_value, end_ptr, offset_ptr, full_length, topk, threads,
-          stream);
+          stream, begin_ptr);
     else
       launch_sort_output_offset_typed<int64_t, 1024>(
           output, output_value, end_ptr, offset_ptr, full_length, topk, threads,
-          stream);
+          stream, begin_ptr);
   }
   C10_MUSA_KERNEL_LAUNCH_CHECK();
 }
@@ -4795,14 +5283,14 @@ template <typename OutIndexT, typename ValueT, bool kSortByValue,
 __global__ void sort_output_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     ValueT* __restrict__ values, int64_t value_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   __shared__ OutIndexT shared_indices[kSortOutputSmallCap];
   __shared__ ValueT shared_values[kCarryValue ? kSortOutputSmallCap : 1];
 
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -4879,14 +5367,14 @@ __global__ void sort_output_kernel(
 template <typename OutIndexT>
 __global__ void radix_sort_large_index_output_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   using BlockRadixSort = cub::BlockRadixSort<uint32_t, 1024, 8>;
   __shared__ typename BlockRadixSort::TempStorage sort_storage;
 
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -4916,7 +5404,8 @@ template <typename OutIndexT, typename ValueT, bool kCarryValue>
 __global__ void sort_output_large_index_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     ValueT* __restrict__ values, int64_t value_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   // Indices are < 2^23 so int32 fits; 4B values reuse primary SMEM after sort
   // via uint16 orig_pos to keep total SMEM <= 48 KB on MP31.
   constexpr bool kUsePosGather = kCarryValue && (sizeof(ValueT) > 2);
@@ -4936,9 +5425,8 @@ __global__ void sort_output_large_index_kernel(
                 "orig_pos sentinel 0xFFFFu requires kSortOutputLargeCap < 0xFFFFu");
 
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -5020,7 +5508,8 @@ template <typename OutIndexT>
 __global__ void sort_output_large_value_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   __shared__ union {
     uint32_t keys[kSortOutputLargeCap];
     int32_t indices[kSortOutputLargeCap];
@@ -5032,9 +5521,8 @@ __global__ void sort_output_large_value_kernel(
                 "orig_pos sentinel 0xFFFFu requires kSortOutputLargeCap < 0xFFFFu");
 
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -5329,7 +5817,8 @@ template <typename OutIndexT>
 __global__ void sort_value_output_bucket_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   __shared__ unsigned s_key[kValueSortFastMax];
   __shared__ OutIndexT s_idx[kValueSortFastMax];
   __shared__ int s_staged[kValueSortFastMax];
@@ -5341,9 +5830,8 @@ __global__ void sort_value_output_bucket_kernel(
 
   const int tid = static_cast<int>(threadIdx.x);
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -5426,15 +5914,15 @@ template <typename OutIndexT, int kThreads, int kItemsPerThread>
 __global__ void radix_sort_packed_value_output_kernel(
     OutIndexT* __restrict__ output, int64_t output_stride,
     float* __restrict__ values, int64_t value_stride,
-    const int* __restrict__ end_ptr, int full_length, int topk) {
+    const int* __restrict__ end_ptr, int full_length, int topk,
+    const int* __restrict__ begin_ptr = nullptr) {
   using BlockRadixSort =
       cub::BlockRadixSort<uint64_t, kThreads, kItemsPerThread>;
   __shared__ typename BlockRadixSort::TempStorage sort_storage;
 
   const int row_index = static_cast<int>(blockIdx.x);
-  int valid_count = end_ptr ? end_ptr[row_index] : full_length;
-  if (valid_count > full_length) valid_count = full_length;
-  if (valid_count > topk) valid_count = topk;
+  const int valid_count =
+      resolve_valid_count(row_index, full_length, topk, begin_ptr, end_ptr);
   if (valid_count <= 1) return;
   OutIndexT* row = output + static_cast<int64_t>(row_index) * output_stride;
   if (row[0] == static_cast<OutIndexT>(kNanSentinel)) return;
@@ -5469,7 +5957,8 @@ template <typename OutIndexT>
 void launch_sort_output_typed(
     at::Tensor& output, const c10::optional<at::Tensor>& output_value,
     const int* end_ptr, int full_length, bool sort_by_value,
-    bool supports_bitset, musaStream_t stream) {
+    bool supports_bitset, musaStream_t stream,
+    const int* begin_ptr = nullptr) {
   const int rows = static_cast<int>(output.size(0));
   const int topk = static_cast<int>(output.size(1));
   const int64_t output_stride = output.stride(0);
@@ -5482,31 +5971,31 @@ void launch_sort_output_typed(
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0),
-              end_ptr, full_length, topk);
+              end_ptr, full_length, topk, begin_ptr);
     else if (topk > 2048)
       radix_sort_packed_value_output_kernel<OutIndexT, 1024, 4>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0),
-              end_ptr, full_length, topk);
+              end_ptr, full_length, topk, begin_ptr);
     else if (topk > 1024)
       radix_sort_packed_value_output_kernel<OutIndexT, 1024, 2>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0),
-              end_ptr, full_length, topk);
+              end_ptr, full_length, topk, begin_ptr);
     else
       sort_value_output_bucket_kernel<OutIndexT>
           <<<rows, 256, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0),
-              end_ptr, full_length, topk);
+              end_ptr, full_length, topk, begin_ptr);
   } else if (should_use_bitset_sort(topk, full_length, rows,
                                     output_value.has_value(), sort_by_value,
                                     supports_bitset)) {
     const bool launched = launch_standalone_bitset_dispatch(
         BitsetTiers{}, output.data_ptr<OutIndexT>(), rows, output_stride,
-        end_ptr, full_length, topk, stream);
+        end_ptr, full_length, topk, stream, begin_ptr);
     TORCH_CHECK(launched, "full_length exceeds bitset tiers");
   } else if (topk > 4096) {
     TORCH_CHECK(topk <= kSortOutputLargeCap,
@@ -5515,49 +6004,51 @@ void launch_sort_output_typed(
       radix_sort_large_index_output_kernel<OutIndexT>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride, end_ptr, full_length,
-              topk);
+              topk, begin_ptr);
     } else if (output_value->scalar_type() == at::kFloat) {
       sort_output_large_index_kernel<OutIndexT, float, true>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               output_value->data_ptr<float>(), output_value->stride(0), end_ptr,
-              full_length, topk);
+              full_length, topk, begin_ptr);
     } else {
       sort_output_large_index_kernel<OutIndexT, __mt_bfloat16, true>
           <<<rows, 1024, 0, stream>>>(
               output.data_ptr<OutIndexT>(), output_stride,
               reinterpret_cast<__mt_bfloat16*>(output_value->data_ptr()),
-              output_value->stride(0), end_ptr, full_length, topk);
+              output_value->stride(0), end_ptr, full_length, topk, begin_ptr);
     }
   } else if (!output_value.has_value()) {
     sort_output_kernel<OutIndexT, int, false, false>
         <<<rows, sort_threads, 0, stream>>>(
             output.data_ptr<OutIndexT>(), output_stride, nullptr, 0, end_ptr,
-            full_length, topk);
+            full_length, topk, begin_ptr);
   } else if (output_value->scalar_type() == at::kFloat) {
     sort_output_kernel<OutIndexT, float, false, true>
         <<<rows, sort_threads, 0, stream>>>(
             output.data_ptr<OutIndexT>(), output_stride,
             output_value->data_ptr<float>(), output_value->stride(0), end_ptr,
-            full_length, topk);
+            full_length, topk, begin_ptr);
   } else {
     sort_output_kernel<OutIndexT, __mt_bfloat16, false, true>
         <<<rows, sort_threads, 0, stream>>>(
             output.data_ptr<OutIndexT>(), output_stride,
             reinterpret_cast<__mt_bfloat16*>(output_value->data_ptr()),
-            output_value->stride(0), end_ptr, full_length, topk);
+            output_value->stride(0), end_ptr, full_length, topk, begin_ptr);
   }
 }
 
 void launch_sort_output(
     at::Tensor& output, const c10::optional<at::Tensor>& output_value,
     const c10::optional<at::Tensor>& end, int64_t full_length64,
-    bool sort_by_value) {
+    bool sort_by_value,
+    const c10::optional<at::Tensor>& begin = c10::nullopt) {
   TORCH_CHECK(output.device().type() == c10::DeviceType::PrivateUse1 &&
                   (!output_value.has_value() ||
                    output_value->device() == output.device()) &&
+                  (!begin.has_value() || begin->device() == output.device()) &&
                   (!end.has_value() || end->device() == output.device()),
-              "output/value/end must be MUSA tensors on the same device");
+              "output/value/begin/end must be MUSA tensors on the same device");
   TORCH_CHECK(output.dim() == 2 && output.stride(1) == 1 &&
                   (output.scalar_type() == at::kInt ||
                    output.scalar_type() == at::kLong),
@@ -5573,6 +6064,10 @@ void launch_sort_output(
                   (output_value.has_value() &&
                    output_value->scalar_type() == at::kFloat),
               "value sorting requires FP32 output_value");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == output.size(0) && begin->is_contiguous()),
+              "begin must be contiguous int32 [batch]");
   TORCH_CHECK(!end.has_value() ||
                   (end->scalar_type() == at::kInt && end->dim() == 1 &&
                    end->size(0) == output.size(0) && end->is_contiguous()),
@@ -5582,6 +6077,7 @@ void launch_sort_output(
   const int rows = static_cast<int>(output.size(0));
   if (rows == 0) return;
   const int full_length = static_cast<int>(full_length64);
+  const int* begin_ptr = begin.has_value() ? begin->data_ptr<int>() : nullptr;
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   at::musa::MUSAGuard guard(output.device());
   const auto stream = at::musa::getCurrentMUSAStream(output.device().index());
@@ -5589,11 +6085,11 @@ void launch_sort_output(
   if (output.scalar_type() == at::kInt)
     launch_sort_output_typed<int32_t>(
         output, output_value, end_ptr, full_length, sort_by_value,
-        supports_bitset, stream);
+        supports_bitset, stream, begin_ptr);
   else
     launch_sort_output_typed<int64_t>(
         output, output_value, end_ptr, full_length, sort_by_value,
-        supports_bitset, stream);
+        supports_bitset, stream, begin_ptr);
   C10_MUSA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -5604,7 +6100,8 @@ int launch_topk_fp32(
     int64_t idx_fill64 = 2147483647,
     double value_fill64 = -INFINITY,
     bool abort_when_nan_found = true, bool sort_by_value = false,
-    bool sort_by_index = false) {
+    bool sort_by_index = false,
+    const c10::optional<at::Tensor>& begin = c10::nullopt) {
   TORCH_CHECK(input.device().type() == c10::DeviceType::PrivateUse1,
               "input must be a MUSA tensor");
   TORCH_CHECK(input.scalar_type() == at::kFloat, "input must be float32");
@@ -5628,6 +6125,11 @@ int launch_topk_fp32(
                    output_value->size(1) == topk &&
                    output_value->stride(1) == 1),
               "output_value must be FP32 [batch, topk]");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->device() == input.device() &&
+                   begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == input.size(0) && begin->is_contiguous()),
+              "begin must be contiguous int32 [batch]");
   TORCH_CHECK(!end.has_value() ||
                   (end->device() == input.device() && end->scalar_type() == at::kInt &&
                    end->dim() == 1 && end->size(0) == input.size(0) &&
@@ -5644,6 +6146,7 @@ int launch_topk_fp32(
   float* values = output_value.has_value()
       ? output_value->data_ptr<float>()
       : nullptr;
+  const int* begin_ptr = begin.has_value() ? begin->data_ptr<int>() : nullptr;
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   at::musa::MUSAGuard guard(input.device());
   const auto stream = at::musa::getCurrentMUSAStream(input.device().index());
@@ -5664,7 +6167,7 @@ int launch_topk_fp32(
         static_cast<int32_t>(idx_fill64), static_cast<float>(value_fill64),
         topk, output_value.has_value(), sort_by_value, num_sms,
         max_threads_per_sm, is_mp32_plus, stream, sort_by_index,
-        supports_bitset);
+        supports_bitset, begin_ptr);
   else
     kernel_sort = launch_topk_fp32_typed(
         input_ptr, output.data_ptr<int64_t>(), rows, width, input_stride,
@@ -5672,7 +6175,7 @@ int launch_topk_fp32(
         static_cast<int64_t>(idx_fill64), static_cast<float>(value_fill64),
         topk, output_value.has_value(), sort_by_value, num_sms,
         max_threads_per_sm, is_mp32_plus, stream, sort_by_index,
-        supports_bitset);
+        supports_bitset, begin_ptr);
   if (abort_when_nan_found) {
     if (output.scalar_type() == at::kInt)
       launch_nan_guard(output.data_ptr<int32_t>(), rows, output_stride, stream);
@@ -5689,7 +6192,8 @@ void launch_topk_bf16(
     const c10::optional<at::Tensor>& end = c10::nullopt,
     int64_t idx_fill64 = 2147483647,
     double value_fill64 = -INFINITY,
-    bool abort_when_nan_found = true) {
+    bool abort_when_nan_found = true,
+    const c10::optional<at::Tensor>& begin = c10::nullopt) {
   TORCH_CHECK(input.device().type() == c10::DeviceType::PrivateUse1,
               "input must be a MUSA tensor");
   TORCH_CHECK(output.device() == input.device(), "output device mismatch");
@@ -5709,6 +6213,11 @@ void launch_topk_bf16(
                    output_value->size(1) == topk &&
                    output_value->stride(1) == 1),
               "output_value must be BF16 [batch, topk] with contiguous last dim");
+  TORCH_CHECK(!begin.has_value() ||
+                  (begin->device() == input.device() &&
+                   begin->scalar_type() == at::kInt && begin->dim() == 1 &&
+                   begin->size(0) == input.size(0) && begin->is_contiguous()),
+              "begin must be contiguous int32 [batch]");
   TORCH_CHECK(!end.has_value() ||
                   (end->device() == input.device() && end->scalar_type() == at::kInt &&
                    end->dim() == 1 && end->size(0) == input.size(0) &&
@@ -5731,6 +6240,7 @@ void launch_topk_bf16(
   auto* value_ptr = output_value.has_value()
       ? reinterpret_cast<__mt_bfloat16*>(output_value->data_ptr())
       : nullptr;
+  const int* begin_ptr = begin.has_value() ? begin->data_ptr<int>() : nullptr;
   const int* end_ptr = end.has_value() ? end->data_ptr<int>() : nullptr;
   Bf16Bits fill_bits;
   fill_bits.value = static_cast<__mt_bfloat16>(static_cast<float>(value_fill64));
@@ -5751,14 +6261,14 @@ void launch_topk_bf16(
         output_stride, value_ptr, value_stride, end_ptr,
         static_cast<int32_t>(idx_fill64), fill_bits.value, topk,
         output_value.has_value(), abort_when_nan_found, num_sms,
-        max_threads_per_sm, is_mp32_plus, stream);
+        max_threads_per_sm, is_mp32_plus, stream, begin_ptr);
   else
     launch_topk_bf16_typed(
         input_ptr, output.data_ptr<int64_t>(), rows, width, input_stride,
         output_stride, value_ptr, value_stride, end_ptr,
         static_cast<int64_t>(idx_fill64), fill_bits.value, topk,
         output_value.has_value(), abort_when_nan_found, num_sms,
-        max_threads_per_sm, is_mp32_plus, stream);
+        max_threads_per_sm, is_mp32_plus, stream, begin_ptr);
   if (abort_when_nan_found) {
     if (output.scalar_type() == at::kInt)
       launch_nan_guard(output.data_ptr<int32_t>(), rows, output_stride, stream);
@@ -8007,19 +8517,19 @@ pybind11::dict fp32_kernel_attrs() {
           &topk_fp32_sample_survivor_kernel<512, int32_t, false>));
   const musaFuncAttributes sg256_k2048 = query_func_attrs(
       reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<256, 5632, int32_t, false>));
+          &topk_fp32_sample_survivor_gen_kernel<512, 13, 768, int32_t, false>));
   const musaFuncAttributes sg256_k512 = query_func_attrs(
       reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<256, 3584, int32_t, false>));
+          &topk_fp32_sample_survivor_gen_kernel<512, 11, 512, int32_t, false>));
   const musaFuncAttributes sg1024_k2048 = query_func_attrs(
       reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<1024, 5632, int32_t, false>));
+          &topk_fp32_sample_survivor_gen_kernel<1024, 10, 2048, int32_t, false>));
   const musaFuncAttributes bsg256_k2048 = query_func_attrs(
       reinterpret_cast<const void*>(
-          &topk_bf16_sample_survivor_gen_kernel<256, 5632, int32_t>));
+          &topk_bf16_sample_survivor_gen_kernel<512, 13, 768, int32_t>));
   const musaFuncAttributes bsg256_k512 = query_func_attrs(
       reinterpret_cast<const void*>(
-          &topk_bf16_sample_survivor_gen_kernel<256, 3584, int32_t>));
+          &topk_bf16_sample_survivor_gen_kernel<512, 11, 512, int32_t>));
   pybind11::dict d;
   d["sg256_k2048_numRegs"] = sg256_k2048.numRegs;
   d["sg256_k2048_localBytes"] = static_cast<int64_t>(sg256_k2048.localSizeBytes);
@@ -8267,7 +8777,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
 #ifdef DEEP_SELECT_MUSA_ARCHS
   module.attr("compiled_architectures") = DEEP_SELECT_STRINGIFY(DEEP_SELECT_MUSA_ARCHS);
 #endif
-  module.def("topk_bf16", &launch_topk_bf16, "DeepSelect BF16 MUSA topk");
+  module.def("topk_bf16", &launch_topk_bf16, "DeepSelect BF16 MUSA topk",
+             pybind11::arg("input"), pybind11::arg("output"),
+             pybind11::arg("output_value") = c10::nullopt,
+             pybind11::arg("end") = c10::nullopt,
+             pybind11::arg("idx_fill") = 2147483647,
+             pybind11::arg("value_fill") = -INFINITY,
+             pybind11::arg("abort_when_nan_found") = true,
+             pybind11::arg("begin") = c10::nullopt);
   module.def("topk_fp32", &launch_topk_fp32, "DeepSelect FP32 MUSA topk",
              pybind11::arg("input"), pybind11::arg("output"),
              pybind11::arg("output_value") = c10::nullopt,
@@ -8276,7 +8793,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
              pybind11::arg("value_fill") = -INFINITY,
              pybind11::arg("abort_when_nan_found") = true,
              pybind11::arg("sort_by_value") = false,
-             pybind11::arg("sort_by_index") = false);
+             pybind11::arg("sort_by_index") = false,
+             pybind11::arg("begin") = c10::nullopt);
   module.def("topk_fp32_multi", &launch_topk_fp32_multi,
              "DeepSelect FP32 MUSA multi-CTA topk");
   module.def("topk_fp32_two_stage", &launch_topk_fp32_two_stage,
@@ -8284,11 +8802,22 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
   module.def("two_stage_scratch_ints", &two_stage_scratch_ints,
              "Experimental two-stage scratch size in int32 words");
   module.def("output_idx_offset", &launch_output_idx_offset,
-             "DeepSelect MUSA output index offset epilogue");
+             "DeepSelect MUSA output index offset epilogue",
+             pybind11::arg("output"), pybind11::arg("end"),
+             pybind11::arg("offset"), pybind11::arg("full_length"),
+             pybind11::arg("begin") = c10::nullopt);
   module.def("sort_output", &launch_sort_output,
-             "DeepSelect MUSA native sort epilogue");
+             "DeepSelect MUSA native sort epilogue",
+             pybind11::arg("output"), pybind11::arg("output_value"),
+             pybind11::arg("end"), pybind11::arg("full_length"),
+             pybind11::arg("sort_by_value"),
+             pybind11::arg("begin") = c10::nullopt);
   module.def("sort_output_fused", &launch_sort_output_fused,
-             "DeepSelect MUSA fused sort+offset epilogue");
+             "DeepSelect MUSA fused sort+offset epilogue",
+             pybind11::arg("output"), pybind11::arg("output_value"),
+             pybind11::arg("end"), pybind11::arg("offset"),
+             pybind11::arg("full_length"),
+             pybind11::arg("begin") = c10::nullopt);
   module.def("topk_bf16_multi", &launch_topk_bf16_multi,
              "DeepSelect BF16 MUSA multi-CTA topk");
   module.def("topk_bf16_persist", &launch_topk_bf16_persist,

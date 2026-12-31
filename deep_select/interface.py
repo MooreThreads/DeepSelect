@@ -93,9 +93,10 @@ def topk(
         input: (b, vocab_size), dtype=torch.bfloat16/torch.float. Ascend only supports torch.bfloat16. stride(0) must be a multiple of `deep_select.get_stride_requirement()[0]` bytes, and stride(1) must be 1.
         topk: int. Select topk elements for each row.
         sorted: bool. Whether to return sorted **output_val**. Only supports fp32. Ascend only supports False; CUDA and MUSA support it.
-        begin(optional): (b,), dtype=int32. CURRENTLY NOT SUPPORTED. The left(inclusive) range for input row, default is 0.
+        begin(optional): (b,), dtype=int32. The left(inclusive) range for input row, default is 0. Currently supported on MUSA (not yet supported on CUDA/Ascend). The stride of this tensor must be 1.
+                         For each row i, selection runs over `input[i, begin[i]:end[i]]` (clamped to `[0, vocab_size]`), and returned indices are 0-based relative to `begin[i]` (i.e. in `[0, max(0, end[i] - begin[i]))`). Pass `output_idx_offset=begin` to obtain absolute column indices.
         end(optional): (b,), dtype=int32. The right(exclusive) range for input row, default is vocab_size. The stride of this tensor must be 1.
-                       Note when end[i] <= topk, valid elements will be gathered at the beginning of values and indices returned. The rest of `values` will be filled with `value_oob_fill_value`, while the rest of `indices` will be filled with `idx_oob_fill_value` (won't be plused by `output_idx_offset`).
+                       Note when end[i] - begin[i] <= topk, valid elements will be gathered at the beginning of values and indices returned. The rest of `values` will be filled with `value_oob_fill_value`, while the rest of `indices` will be filled with `idx_oob_fill_value` (won't be plused by `output_idx_offset`).
                        `end` <= `vocab_size` must be held
         indices_type: torch.dtype. The output indices dtype, only support torch.int32 and torch.int64. Ascend only supports torch.int32.
         sorted_index: bool. Whether to return sorted **output_idx**.
@@ -127,7 +128,6 @@ def topk(
     else:
         assert output_idx.dtype == indices_type
 
-    assert begin is None, "`begin` is not supported now"
     assert hint is None, "`hint` is not supported now"
     _backend.topk(
         input,

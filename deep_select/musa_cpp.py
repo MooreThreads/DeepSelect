@@ -264,6 +264,7 @@ def launch_topk_bf16(
     idx_fill: int = 2147483647,
     value_fill: float = float("-inf"),
     abort_when_nan_found: bool = True,
+    begin: torch.Tensor | None = None,
 ) -> None:
     rows = input.shape[0]
     width = input.shape[1]
@@ -288,7 +289,8 @@ def launch_topk_bf16(
             cap,
         )
         if (
-            end is None
+            begin is None
+            and end is None
             and input.dtype == torch.bfloat16
             and output.dtype in (torch.int32, torch.int64)
             and 0 < rows <= _PERSIST_MAX_ROWS
@@ -346,7 +348,8 @@ def launch_topk_bf16(
         return
     multi_parts = _multi_cta_parts(width, num_sms, rows, cap)
     if (
-        end is None
+        begin is None
+        and end is None
         and rows <= 8
         and width > 131072
         and input.is_contiguous()
@@ -382,6 +385,7 @@ def launch_topk_bf16(
             idx_fill,
             value_fill,
             abort_when_nan_found,
+            begin,
         )
 
 
@@ -395,6 +399,7 @@ def launch_topk_fp32(
     abort_when_nan_found: bool = True,
     sort_by_value: bool = False,
     sort_by_index: bool = False,
+    begin: torch.Tensor | None = None,
 ) -> KernelSortOrder:
     """Returns which ordering the selector already produced in-kernel."""
     rows, width = input.shape
@@ -405,6 +410,7 @@ def launch_topk_fp32(
     module = _module(input.device)
     if (
         os.getenv("DEEP_SELECT_MUSA_FP32_TWO_STAGE") == "1"
+        and begin is None
         and end is None
         and 0 < rows <= 16
         and 262144 <= width <= 1048576
@@ -432,6 +438,7 @@ def launch_topk_fp32(
     fp32_persist_launch = getattr(module, "topk_fp32_persist", None)
     if (
         fp32_persist_launch is not None
+        and begin is None
         and end is None
         and 0 < rows <= _PERSIST_MAX_ROWS
         and 0 < topk <= _PERSIST_MAX_TOPK
@@ -472,7 +479,8 @@ def launch_topk_fp32(
             )
     multi_parts = _multi_cta_parts(width, num_sms, rows, cap)
     if (
-        end is None
+        begin is None
+        and end is None
         and rows <= 8
         and width >= 1048576
         and input.is_contiguous()
@@ -507,6 +515,7 @@ def launch_topk_fp32(
                 abort_when_nan_found,
                 sort_by_value,
                 sort_by_index,
+                begin,
             )
         )
     )
@@ -517,8 +526,11 @@ def launch_output_idx_offset(
     end: torch.Tensor | None,
     offset: torch.Tensor,
     full_length: int,
+    begin: torch.Tensor | None = None,
 ) -> None:
-    _module(output.device).output_idx_offset(output, end, offset, full_length)
+    _module(output.device).output_idx_offset(
+        output, end, offset, full_length, begin
+    )
 
 
 def launch_sort_output_fused(
@@ -527,9 +539,10 @@ def launch_sort_output_fused(
     end: torch.Tensor | None,
     offset: torch.Tensor | None,
     full_length: int,
+    begin: torch.Tensor | None = None,
 ) -> None:
     _module(output.device).sort_output_fused(
-        output, output_value, end, offset, full_length
+        output, output_value, end, offset, full_length, begin
     )
 
 
@@ -560,7 +573,8 @@ def launch_sort_output(
     end: torch.Tensor | None,
     full_length: int,
     sort_by_value: bool,
+    begin: torch.Tensor | None = None,
 ) -> None:
     _module(output.device).sort_output(
-        output, output_value, end, full_length, sort_by_value
+        output, output_value, end, full_length, sort_by_value, begin
     )

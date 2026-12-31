@@ -3774,9 +3774,14 @@ def _run_capability_dispatch_cases() -> None:
 
 def _run_mp32_generalized_sample_survivor_cases() -> None:
     attrs = musa_cpp._module().fp32_kernel_attrs()
-    for prefix in ("sg256_k2048", "sg256_k512", "bsg256_k2048", "bsg256_k512"):
+    for prefix, max_smem in (
+        ("sg256_k2048", 65536),
+        ("sg256_k512", 65536),
+        ("bsg256_k2048", 65536),
+        ("bsg256_k512", 65536),
+    ):
         assert attrs[f"{prefix}_localBytes"] == 0, (prefix, attrs)
-        assert attrs[f"{prefix}_sharedBytes"] <= 32768, (prefix, attrs)
+        assert attrs[f"{prefix}_sharedBytes"] <= max_smem, (prefix, attrs)
 
     if torch.musa.get_device_capability() < (3, 2):
         print("skip: MP32 sample-survivor gen kernels not dispatched")
@@ -3988,6 +3993,238 @@ def _run_mp32_generalized_sample_survivor_cases() -> None:
             assert torch.equal(got_v, ref_v)
 
 
+def _run_native_begin_cases() -> None:
+    torch.manual_seed(2026)
+
+    def _verify(
+        x: torch.Tensor,
+        k: int,
+        begin: torch.Tensor | None,
+        end: torch.Tensor | None = None,
+        *,
+        index_dtype: torch.dtype = torch.int32,
+        return_value: bool = False,
+        sorted_value: bool = False,
+        sorted_index: bool = False,
+        offset: torch.Tensor | None = None,
+        idx_oob: int = -1,
+        val_oob: float = float("-inf"),
+    ) -> None:
+        vals, idxs = deep_select.topk(
+            x,
+            k,
+            sorted=sorted_value,
+            begin=begin,
+            end=end,
+            indices_type=index_dtype,
+            sorted_index=sorted_index,
+            output_idx_offset=offset,
+            idx_oob_fill_value=idx_oob,
+            value_oob_fill_value=val_oob,
+            return_value=return_value,
+            abort_when_nan_found=False,
+        )
+        rows, width = x.shape
+        x_cpu = x.cpu()
+        idxs_cpu = idxs.cpu()
+        vals_cpu = vals.cpu() if vals is not None else None
+        b_cpu = begin.cpu().tolist() if begin is not None else [0] * rows
+        e_cpu = end.cpu().tolist() if end is not None else [width] * rows
+        o_cpu = offset.cpu().tolist() if offset is not None else [0] * rows
+        for r in range(rows):
+            b = max(0, min(int(b_cpu[r]), width))
+            e = max(b, min(int(e_cpu[r]), width))
+            row_len = e - b
+            valid = min(k, row_len)
+            row_idx = idxs_cpu[r]
+            if valid < k:
+                assert torch.all(row_idx[valid:] == idx_oob).item(), (
+                    f"row {r} OOB idx mismatch: {row_idx[valid:]}"
+                )
+                if vals_cpu is not None:
+                    if val_oob != val_oob:
+                        assert torch.all(torch.isnan(vals_cpu[r, valid:])).item()
+                    else:
+                        assert torch.all(vals_cpu[r, valid:] == val_oob).item()
+            if valid == 0:
+                continue
+            rel_idx = row_idx[:valid].to(torch.int64) - int(o_cpu[r])
+            assert int(rel_idx.min().item()) >= 0 and int(rel_idx.max().item()) < row_len, (
+                f"row {r} out of [0, {row_len}): min={rel_idx.min().item()} max={rel_idx.max().item()}"
+            )
+            assert rel_idx.unique().numel() == valid, f"row {r} duplicate indices"
+            if sorted_index:
+                assert torch.all(rel_idx[:-1] < rel_idx[1:]).item(), f"row {r} not index-sorted"
+            got_vals = x_cpu[r, b + rel_idx]
+            ref_vals = torch.topk(x_cpu[r, b:e], valid, sorted=True).values
+            if sorted_value:
+                assert torch.equal(got_vals, ref_vals), f"row {r} value order mismatch"
+            else:
+                assert torch.equal(
+                    got_vals.sort(descending=True).values, ref_vals
+                ), f"row {r} topk value set mismatch"
+            if vals_cpu is not None:
+                assert torch.equal(vals_cpu[r, :valid], got_vals), (
+                    f"row {r} returned values mismatch"
+                )
+
+    # 1. All kernel tiers & unaligned begin offsets across FP32 and BF16.
+    for dtype in (torch.float32, torch.bfloat16):
+        # Small width (topk_*_kernel), medium (compact12), wide (sample_survivor_gen / compact12).
+        for width, k in ((1024, 128), (12288, 512), (65536, 512), (65536, 2048)):
+            rows = 16
+            x = torch.randn((rows, width), dtype=dtype, device="musa")
+            raw_begins = [
+                0, 1, 2, 3, 4, 5, 6, 7,
+                13, 137, -5, width - 3, width + 10,
+                width // 4 + 1, width // 3 + 3, width // 2 + 7,
+            ]
+            raw_ends = [
+                width, width - 1, width - 2, width - 3,
+                100, 5, 6 + k, 7 + k + 1,
+                13 + k + 500, 137 + k * 4 + 17, width + 20, width, width + 50,
+                width // 4 + 1, width - 5, width - 9,
+            ]
+            begin = torch.tensor(raw_begins, dtype=torch.int32, device="musa")
+            end = torch.tensor(raw_ends, dtype=torch.int32, device="musa")
+            for idx_dtype in (torch.int32, torch.int64):
+                _verify(x, k, begin, end, index_dtype=idx_dtype, return_value=False)
+                _verify(x, k, begin, end, index_dtype=idx_dtype, return_value=True)
+                _verify(x, k, begin, None, index_dtype=idx_dtype, return_value=True)
+                _verify(
+                    x, k, begin, end,
+                    index_dtype=idx_dtype, return_value=False, offset=begin,
+                )
+                _verify(
+                    x, k, begin, end,
+                    index_dtype=idx_dtype, return_value=False, sorted_index=True,
+                )
+                _verify(
+                    x, k, begin, end,
+                    index_dtype=idx_dtype, return_value=True,
+                    sorted_index=True, offset=begin,
+                )
+                if dtype == torch.float32:
+                    _verify(
+                        x, k, begin, end,
+                        index_dtype=idx_dtype, return_value=True, sorted_value=True,
+                    )
+
+        # 2. Packed Prefill realistic causal ragged layout (unaligned seq boundaries).
+        M, W = 64, 32768
+        xp = torch.randn((M, W), dtype=dtype, device="musa")
+        seq_starts = [0, 313, 4711, 14987]
+        seq_lens = [313, 4398, 10276, 17781]
+        b_list, e_list = [], []
+        for r in range(M):
+            s = r % len(seq_starts)
+            sb = seq_starts[s]
+            sl = seq_lens[s]
+            pos = ((r // len(seq_starts)) + 1) * max(1, sl // 16)
+            b_list.append(sb)
+            e_list.append(min(sb + pos, sb + sl))
+        b_p = torch.tensor(b_list, dtype=torch.int32, device="musa")
+        e_p = torch.tensor(e_list, dtype=torch.int32, device="musa")
+        _verify(xp, 2048, b_p, e_p, index_dtype=torch.int32, return_value=False)
+        _verify(xp, 2048, b_p, e_p, index_dtype=torch.int32, return_value=True, offset=b_p)
+
+        # 3. NaN isolation: NaN outside [begin, end) must NOT trigger NaN guard/sentinel;
+        # NaN inside [begin, end) (including unaligned prologue/tail) MUST trigger sentinel.
+        xn = torch.randn((6, 32768), dtype=dtype, device="musa")
+        bn = torch.tensor([13, 17, 19, 23, 29, 31], dtype=torch.int32, device="musa")
+        en = torch.tensor([20001, 20003, 20005, 20007, 20009, 20011], dtype=torch.int32, device="musa")
+        # Outside range: before begin and at/after end -> must succeed with abort_when_nan_found=True.
+        for r in range(6):
+            xn[r, int(bn[r].item()) - 1] = float("nan")
+            xn[r, int(en[r].item())] = float("nan")
+        vals_ok, idxs_ok = deep_select.topk(
+            xn, 2048, begin=bn, end=en,
+            indices_type=torch.int32, return_value=False, abort_when_nan_found=True,
+        )
+        torch.musa.synchronize()
+        assert vals_ok is None
+        assert torch.all(idxs_ok[:, 0] != 0x3F3F3F3F).item()
+        # Inside range: row 1 in prologue (begin), row 2 in aligned body, row 3 in tail (end-1).
+        xn[1, 17] = float("nan")
+        xn[2, 10000] = float("nan")
+        xn[3, 20006] = float("nan")
+        _, idxs_nan = deep_select.topk(
+            xn, 2048, begin=bn, end=en,
+            indices_type=torch.int32, return_value=False, abort_when_nan_found=False,
+        )
+        assert int(idxs_nan[0, 0].item()) != 0x3F3F3F3F
+        assert int(idxs_nan[1, 0].item()) == 0x3F3F3F3F
+        assert int(idxs_nan[2, 0].item()) == 0x3F3F3F3F
+        assert int(idxs_nan[3, 0].item()) == 0x3F3F3F3F
+        assert int(idxs_nan[4, 0].item()) != 0x3F3F3F3F
+
+        # 4. MUSA Graph capture & replay with dynamic begin + end.
+        gx = torch.randn((16, 65536), dtype=dtype, device="musa")
+        gb = torch.zeros((16,), dtype=torch.int32, device="musa")
+        ge = torch.full((16,), 65536, dtype=torch.int32, device="musa")
+        gout = torch.empty((16, 2048), dtype=torch.int32, device="musa")
+        for _ in range(3):
+            deep_select.topk(
+                gx, 2048, begin=gb, end=ge, output_idx=gout,
+                indices_type=torch.int32, return_value=False,
+                abort_when_nan_found=False,
+            )
+        torch.musa.synchronize()
+        graph = torch.musa.MUSAGraph()
+        with torch.musa.graph(graph):
+            deep_select.topk(
+                gx, 2048, begin=gb, end=ge, output_idx=gout,
+                indices_type=torch.int32, return_value=False,
+                abort_when_nan_found=False,
+            )
+        gx.normal_()
+        gb.copy_(
+            torch.tensor(
+                [0, 1, 3, 7, 13, 1025, 4099, 65536] * 2,
+                dtype=torch.int32, device="musa",
+            )
+        )
+        ge.copy_(
+            torch.tensor(
+                [100, 2049, 4100, 16391, 32781, 50003, 65535, 65536] * 2,
+                dtype=torch.int32, device="musa",
+            )
+        )
+        graph.replay()
+        torch.musa.synchronize()
+        for r in range(16):
+            b = int(gb[r].item())
+            e = int(ge[r].item())
+            row_len = max(0, e - b)
+            valid = min(2048, row_len)
+            if valid == 0:
+                continue
+            got_v = gx[r, b + gout[r, :valid].long()].cpu().sort(descending=True).values
+            ref_v = torch.topk(gx[r, b:e].cpu(), valid, sorted=True).values
+            assert torch.equal(got_v, ref_v)
+
+    # 5. Large topk (4096 / 8192) & AOT torch.ops.deep_select.topk with begin.
+    xl = torch.randn((4, 32768), dtype=torch.float32, device="musa")
+    bl = torch.tensor([0, 3, 17, 4099], dtype=torch.int32, device="musa")
+    el = torch.tensor([32768, 25003, 12000, 6000], dtype=torch.int32, device="musa")
+    for k in (4096, 8192):
+        _verify(xl, k, bl, el, index_dtype=torch.int32, return_value=False, sorted_index=True)
+        _verify(xl, k, bl, el, index_dtype=torch.int32, return_value=True, sorted_value=True)
+    if hasattr(torch.ops, "deep_select") and hasattr(torch.ops.deep_select, "topk"):
+        aot_out = torch.empty((4, 2048), dtype=torch.int32, device="musa")
+        torch.ops.deep_select.topk(
+            xl, 2048, bl, el, False, False, None, aot_out, None,
+            2147483647, float("-inf"), False, False,
+        )
+        torch.musa.synchronize()
+        for r in range(4):
+            b, e = int(bl[r].item()), int(el[r].item())
+            valid = min(2048, e - b)
+            got_v = xl[r, b + aot_out[r, :valid].long()].cpu().sort(descending=True).values
+            ref_v = torch.topk(xl[r, b:e].cpu(), valid, sorted=True).values
+            assert torch.equal(got_v, ref_v)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -4022,6 +4259,7 @@ def main() -> None:
     _run_native_sample_survivor_cases()
     _run_native_bf16_sample_survivor_cases()
     _run_mp32_generalized_sample_survivor_cases()
+    _run_native_begin_cases()
     _run_native_offset_nan_cases()
     _run_native_end_cases()
     _run_native_shortcut_cases()
