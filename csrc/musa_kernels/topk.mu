@@ -250,13 +250,6 @@ __device__ __forceinline__ uint16_t ordered_key(__mt_bfloat16 value) {
   return ordered_key_from_bits(raw_bits(value));
 }
 
-__device__ __forceinline__ __mt_bfloat16 bf16_from_ordered_key(uint16_t key) {
-  Bf16Bits c;
-  c.bits = (key & 0x8000u) ? static_cast<uint16_t>(key & 0x7FFFu)
-                           : static_cast<uint16_t>(~key);
-  return c.value;
-}
-
 __device__ __forceinline__ uint32_t u32_max(uint32_t a, uint32_t b) {
   return a > b ? a : b;
 }
@@ -1727,7 +1720,7 @@ void topk_bf16_sample_survivor_gen_kernel(
     return;
   }
 
-  // Step 1: Adaptive block-strided coalesced 2-pass 8+8-bit sample thresholding
+  // Alias sample_keys over candidate indices SMEM (disjoint lifetimes).
   constexpr int kBlockElems = 256;
   const int num_blocks =
       (kCandCap >= 4096)
@@ -1818,7 +1811,6 @@ void topk_bf16_sample_survivor_gen_kernel(
         static_cast<uint16_t>((shi << 8) | static_cast<uint16_t>(s_piv_lo));
   }
 
-  // Step 2: 1-pass coalesced 2x-unrolled uint4 scan with max8 fast-skip (indices-only SMEM!)
   if (tid == 0) {
     s_cand_count = 0;
     s_nan_count = 0;
@@ -1846,7 +1838,6 @@ void topk_bf16_sample_survivor_gen_kernel(
     return;
   }
 
-  // Step 3A: Exact single-pass Delta-16 histogram over survivor indices
   for (int b = tid; b < kDeltaBins; b += kThreads) hist[b] = 0;
   if (tid == 0) s_output_count = 0;
   __syncthreads();
@@ -1869,7 +1860,6 @@ void topk_bf16_sample_survivor_gen_kernel(
   const uint16_t pivot_key =
       static_cast<uint16_t>(static_cast<uint32_t>(sample_pivot) + piv_d16);
 
-  // Step 3B: Warp-aggregated exact emit
   const int aligned_cand = ((cand_n + kThreads - 1) / kThreads) * kThreads;
   for (int base = 0; base < aligned_cand; base += kThreads) {
     const int i = base + tid;
@@ -3385,7 +3375,7 @@ void topk_fp32_sample_survivor_gen_kernel(
     return;
   }
 
-  // Step 1: Adaptive block-strided coalesced 2-pass 8+8-bit sample thresholding
+  // Alias sample_keys over candidate indices SMEM (disjoint lifetimes).
   constexpr int kBlockElems = 256;
   const int num_blocks =
       (kCandCap >= 4096)
@@ -3468,7 +3458,6 @@ void topk_fp32_sample_survivor_gen_kernel(
   }
   const uint32_t sample_pivot = pivot_hi16 << 16;
 
-  // Step 2: 1-pass coalesced 4x-unrolled uint4 streaming scan (indices-only SMEM!)
   if (tid == 0) {
     s_cand_count = 0;
     s_nan_count = 0;
@@ -3496,7 +3485,6 @@ void topk_fp32_sample_survivor_gen_kernel(
     return;
   }
 
-  // Step 3A: Single-pass Delta-16 histogram over L2-hot survivor indices
   for (int b = tid; b < kDeltaBins; b += kThreads) smem.select.hist[b] = 0;
   if (tid == 0) {
     s_output_count = 0;
@@ -3522,7 +3510,6 @@ void topk_fp32_sample_survivor_gen_kernel(
   }
   const uint32_t hi16 = pivot_hi16 + piv_d16;
 
-  // Step 3B: Emit strictly-above hi16 with warp-aggregated atomics; compact == hi16 ties
   // Reuse dead hist[256..2047] as tie_idx[896] + tie_key[896] while hist[0..255] counts byte 1.
   for (int b = tid; b < 256; b += kThreads) smem.select.hist[b] = 0;
   __syncthreads();

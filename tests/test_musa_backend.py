@@ -3778,6 +3778,35 @@ def _run_mp32_generalized_sample_survivor_cases() -> None:
         assert attrs[f"{prefix}_localBytes"] == 0, (prefix, attrs)
         assert attrs[f"{prefix}_sharedBytes"] <= 32768, (prefix, attrs)
 
+    if torch.musa.get_device_capability() < (3, 2):
+        print("skip: MP32 sample-survivor gen kernels not dispatched")
+        return
+
+    # Confirm the generalized MP32 sample-survivor kernels actually execute.
+    for dtype, expected_kernel in (
+        (torch.float32, "topk_fp32_sample_survivor_gen_kernel"),
+        (torch.bfloat16, "topk_bf16_sample_survivor_gen_kernel"),
+    ):
+        probe_x = torch.randn((16, 65536), dtype=dtype, device="musa")
+        probe_end = torch.full((16,), 65536, dtype=torch.int32, device="musa")
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.MUSA]
+        ) as prof:
+            deep_select.topk(
+                probe_x,
+                2048,
+                end=probe_end,
+                indices_type=torch.int32,
+                return_value=False,
+                abort_when_nan_found=False,
+            )
+            torch.musa.synchronize()
+        kernel_names = [e.key for e in prof.key_averages() if e.device_time_total > 0]
+        assert any(expected_kernel in name for name in kernel_names), (
+            expected_kernel,
+            kernel_names,
+        )
+
     def _pad_rows(x: torch.Tensor) -> torch.Tensor:
         align = 32 // x.element_size()
         r, w = x.shape
