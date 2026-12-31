@@ -86,7 +86,8 @@ def _can_use_fast_path(
             sorted_value,
             sorted_index,
             musa_cpp._device_capability(musa_cpp._device_index(input.device))
-            == (3, 1),
+            >= (3, 1),
+            device=input.device,
         )
 
     return True

@@ -44,8 +44,8 @@ void topk(
   TORCH_CHECK(
       topk_native_supported(topk, input.size(1), return_value, sorted_value,
                             sorted_index,
-                            is_mp31_device(input.device().index())),
-      "topk > 8192 only supports unsorted or MP31 (3, 1) indices-only "
+                            is_mp31_or_newer_device(input.device().index())),
+      "topk > 8192 only supports unsorted or MP31+ (>= (3, 1)) indices-only "
       "sorted_index with width <= 262144");
   TORCH_CHECK(!sorted_value || (return_value && !sorted_index),
               "sorted_value requires return_value and excludes sorted_index");

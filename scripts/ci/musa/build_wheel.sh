@@ -153,6 +153,7 @@ log "source revision"
   echo "build_torch_musa=$(python3 -c 'import torch_musa; print(torch_musa.__version__)')"
   echo "musa_home=${MUSA_HOME}"
   echo "musa_sdk=$(python3 -c 'from packaging.version import Version; import torch_musa, re; print(re.search(r"musa([0-9.]+)", str(Version(torch_musa.__version__).local)).group(1))')"
+  echo "build_arch=$(python3 -c 'import os, torch, torch_musa; raw=os.environ.get("TORCH_MUSA_ARCH_LIST",""); print(raw if raw else (f"{torch.musa.get_device_capability(0)[0]}{torch.musa.get_device_capability(0)[1]}" if torch.musa.is_available() else "unknown"))')"
   echo "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || date +%s)}"
 } | tee "$OUT_DIR/build-metadata.txt"
 

@@ -16,7 +16,33 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import os
 import pathlib
+
+
+def _format_arch_list(raw: str) -> str:
+    items = []
+    for token in raw.replace(",", ";").split(";"):
+        tok = token.strip().replace(".", "")
+        if not tok or tok.lower() == "unknown":
+            continue
+        norm = tok[3:] if tok.startswith("mp_") else tok
+        if not norm.isdigit():
+            continue
+        items.append(f"mp_{norm}")
+    return ",".join(dict.fromkeys(items))
+
+
+def _resolve_build_arch(cli_arch: str | None, meta: dict[str, str]) -> str:
+    for candidate in (
+        cli_arch or "",
+        meta.get("build_arch", ""),
+        os.environ.get("TORCH_MUSA_ARCH_LIST", ""),
+    ):
+        formatted = _format_arch_list(candidate)
+        if formatted:
+            return formatted
+    return "unknown"
 
 
 def _read_metadata(path: pathlib.Path) -> dict[str, str]:
@@ -37,10 +63,13 @@ def main() -> None:
     ap.add_argument("--local-label", required=True,
                     help="如 musa5.2.0torch2.11.0.post1（不要带 public 前缀和 +）")
     ap.add_argument("--metadata", type=pathlib.Path, default=None)
+    ap.add_argument("--arch", default=None,
+                    help="目标架构列表，如 mp_32 或 31;32（默认读 metadata/TORCH_MUSA_ARCH_LIST）")
     ap.add_argument("--kind", default="wheel", choices=["wheel", "sdist-local"])
     args = ap.parse_args()
 
     meta = _read_metadata(args.metadata) if args.metadata else {}
+    build_arch = _resolve_build_arch(args.arch, meta)
     full_version = (
         f"{args.public_version}+{args.local_label}"
         if args.local_label
@@ -58,7 +87,7 @@ BUILD_TORCH_PUBLIC = {meta.get("build_torch_public", "unknown")!r}
 BUILD_TORCH_MUSA = {meta.get("build_torch_musa", "unknown")!r}
 BUILD_MUSA_HOME = {meta.get("musa_home", "/usr/local/musa")!r}
 BUILD_MUSA_SDK = {meta.get("musa_sdk", "unknown")!r}
-BUILD_ARCH = "mp_31"
+BUILD_ARCH = {build_arch!r}
 BUILD_GIT_HEAD = {meta.get("git_head", "unknown")!r}
 BUILD_MUTLASS_COMMIT = {meta.get("mutlass_commit", "unknown")!r}
 BUILD_CUTLASS_COMMIT = {meta.get("cutlass_commit", "unknown")!r}

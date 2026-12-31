@@ -85,32 +85,68 @@ def _get_scratch(
     return scratch
 
 
-def _persist_parts(rows: int, width: int) -> int | None:
-    """Per-row CTA count for the persistent path, or None if unusable.
+@functools.lru_cache(maxsize=None)
+def _persist_max_resident_ctas(
+    device_index: int, threads: int, out32: bool
+) -> int:
+    module = _module(torch.device("musa", device_index))
+    query = getattr(module, "persist_max_resident_ctas", None)
+    if query is not None:
+        return int(query(device_index, threads, out32))
+    return _device_sm_count(device_index)
 
-    The policy uses a larger CTA count for two-row inputs and a smaller count
-    otherwise, with more workers for multi-row inputs. A 16 B aligned row slice
-    is required; shapes that cannot split evenly use the fallback policy.
-    """
-    totals = (48,) if rows == 6 and width >= 65536 else (
-        (40, 32) if rows == 2 else (32,)
-    )
-    for total in totals:
-        if total % rows:
-            continue
-        parts = total // rows
-        if parts <= 0 or rows * parts > 56:
-            continue
-        if (width + parts - 1) // parts % 8 == 0:
-            return parts
-    return None
+
+def _persist_sm_budget(num_sms: int) -> int:
+    return num_sms - max(1, num_sms // 7) if num_sms >= 8 else num_sms
+
+
+def _persist_parts(
+    rows: int,
+    width: int,
+    max_resident_ctas: int,
+    num_sms: int,
+    cap: tuple[int, int] = (3, 1),
+) -> int | None:
+    if cap >= (3, 2):
+        if rows <= 0 or num_sms <= 0:
+            return None
+        sm_budget = _persist_sm_budget(num_sms)
+        res_budget = (max_resident_ctas * sm_budget) // num_sms
+        cta_cap = min(res_budget, sm_budget)
+        if cta_cap < rows:
+            return None
+        min_width = 131072 if rows == 1 else 524288
+        if width < min_width:
+            return None
+        parts = cta_cap // rows
+        if parts < 2:
+            return None
+        # On MP32+, multi-CTA beats low-CTA-per-row persist on wide multi-row shapes.
+        if (parts <= 4 and width >= 524288) or (
+            parts < 8 and width >= 1048576
+        ):
+            return None
+        return parts
+    cta_cap = min(max_resident_ctas, num_sms)
+    if rows <= 0 or cta_cap < rows or width < _PERSIST_MIN_WIDTH:
+        return None
+    if rows == 6 and width >= 65536:
+        target = min(48, cta_cap)
+    elif rows == 2:
+        target = min(40 if (width + 19) // 20 % 8 == 0 else 32, cta_cap)
+    else:
+        if 32 % rows != 0 and cta_cap >= 32:
+            return None
+        target = min(32, cta_cap)
+    parts = target // rows
+    return parts if parts >= 2 else None
 
 
 @functools.lru_cache(maxsize=None)
 def _fp32_persist_max_resident_ctas(
     device_index: int, threads: int, out32: bool, sort_by_value: bool
 ) -> int:
-    module = _module()
+    module = _module(torch.device("musa", device_index))
     query = getattr(module, "fp32_persist_max_resident_ctas", None)
     if query is not None:
         return int(query(device_index, threads, out32, sort_by_value))
@@ -128,7 +164,7 @@ def _fp32_persist_parts(
     min_width = _FP32_PERSIST_MIN_WIDTH if rows <= 2 else 262144
     if width < min_width:
         return None
-    sm_budget = num_sms - max(1, num_sms // 7) if num_sms >= 8 else num_sms
+    sm_budget = _persist_sm_budget(num_sms)
     cta_cap = min(max_resident_ctas, sm_budget)
     if cta_cap < rows * 2:
         return None
@@ -140,15 +176,44 @@ def _fp32_persist_parts(
     return parts
 
 
-@functools.lru_cache(maxsize=1)
-def _module():
+def _two_stage_parts(rows: int, topk: int, num_sms: int) -> int:
+    if rows <= 0 or num_sms <= 0:
+        return 1
+    max_parts = 8 if rows > 8 and 512 < topk <= 1024 else _TWO_STAGE_PARTS
+    sm_cap = max(4, (4 * num_sms) // rows)
+    return max(1, min(max_parts, sm_cap))
+
+
+def _multi_cta_parts(width: int, num_sms: int, rows: int = 1) -> int:
+    if num_sms < 2 or rows <= 0:
+        return max(0, min(1, num_sms))
+    if width >= 1048576:
+        target = max(min(num_sms, 48), (4 * num_sms) // rows)
+    else:
+        target = min(num_sms, 32)
+    return max(2, min(target, 64))
+
+
+def _module(device: torch.device | None = None):
+    major, minor = _device_capability(_device_index(device))
+    return _module_for_arch(f"{major}{minor}")
+
+
+@functools.lru_cache(maxsize=None)
+def _module_for_arch(arch: str):
     try:
-        return importlib.import_module(".deep_select_musa_cpp", __package__)
+        module = importlib.import_module(".deep_select_musa_cpp", __package__)
+        # Older extensions always requested MP31 and may lack other targets.
+        if arch in getattr(module, "compiled_architectures", "31").split("_"):
+            return module
+        raise ImportError(
+            f"DeepSelect MUSA AOT extension does not include mp_{arch}"
+        )
     except ImportError as aot_error:
         if not _SOURCE.is_file():
             raise ImportError(
-                "DeepSelect MUSA AOT extension is unavailable and the JIT "
-                f"source checkout was not found at {_SOURCE}"
+                f"DeepSelect needs an AOT extension built for mp_{arch} or "
+                f"the JIT source checkout at {_SOURCE}"
             ) from aot_error
 
     from torch_musa.utils.musa_extension import load
@@ -157,7 +222,7 @@ def _module():
     digest = digest_builder.hexdigest()[:16]
     extra_musa_cflags = [
         "-O3",
-        "--offload-arch=mp_31",
+        f"--offload-arch=mp_{arch}",
         "-ffast-math",
         "-Wno-error=address-of-temporary",
         "-fmusa-flush-denormals-to-zero",
@@ -170,7 +235,7 @@ def _module():
         "-mtgpu-fold-global-ldst=1",
     ]
     return load(
-        name=f"deep_select_musa_topk_{digest}",
+        name=f"deep_select_musa_topk_mp_{arch}_{digest}",
         sources=[str(_SOURCE)],
         extra_include_paths=[
             str(_SOURCE.parents[1] / "3rdparty" / "mutlass" / "include")
@@ -194,20 +259,35 @@ def launch_topk_bf16(
     topk = output.shape[1]
     dev_idx = _device_index(input.device)
     cap = _device_capability(dev_idx)
-    module = _module()
+    num_sms = _device_sm_count(dev_idx)
+    module = _module(input.device)
+    threads = 1024 if (cap >= (3, 2) or rows > 1) else 256
+    out32 = output.dtype == torch.int32
+    min_width = (
+        _PERSIST_MIN_WIDTH
+        if cap < (3, 2)
+        else (131072 if rows == 1 else 524288)
+    )
     parts = (
-        _persist_parts(rows, width)
+        _persist_parts(
+            rows,
+            width,
+            _persist_max_resident_ctas(dev_idx, threads, out32),
+            num_sms,
+            cap,
+        )
         if (
             end is None
             and input.dtype == torch.bfloat16
             and output.dtype in (torch.int32, torch.int64)
             and 0 < rows <= _PERSIST_MAX_ROWS
-            and width >= _PERSIST_MIN_WIDTH
+            and width >= min_width
             and width % 8 == 0
             and 0 < topk <= _PERSIST_MAX_TOPK
             and not abort_when_nan_found
             and input.is_contiguous()
             and output.stride(1) == 1
+            and cap >= (3, 1)
         )
         else None
     )
@@ -218,18 +298,27 @@ def launch_topk_bf16(
         and cap == (3, 1)
     ):
         parts = None
-    if parts is not None:
-        threads = 256 if rows == 1 else 1024
-        if (
-            rows == 1
-            and width >= parts * _PERSIST_1024_MIN_ELEMS_PER_CTA
-            and cap == (3, 1)
-        ):
+    if (
+        parts is not None
+        and rows == 1
+        and width >= parts * _PERSIST_1024_MIN_ELEMS_PER_CTA
+        and cap == (3, 1)
+    ):
+        parts_1024 = _persist_parts(
+            rows,
+            width,
+            _persist_max_resident_ctas(dev_idx, 1024, out32),
+            num_sms,
+            cap,
+        )
+        if parts_1024 is not None:
             threads = 1024
+            parts = parts_1024
+    if parts is not None:
         scratch = _get_scratch(
             _persist_scratch_cache,
             input.device,
-            (rows, width, parts),
+            (rows,),
             lambda: module.persist_scratch_ints(rows),
             zero=True,
             dev_idx=dev_idx,
@@ -244,20 +333,21 @@ def launch_topk_bf16(
             abort_when_nan_found,
         )
         return
+    multi_parts = _multi_cta_parts(width, num_sms, rows)
     if (
         end is None
         and rows <= 8
         and width > 131072
         and input.is_contiguous()
+        and multi_parts >= 2
     ):
-        parts = 48 if width >= 1048576 else 32
         scratch = _get_scratch(
             _scratch_cache,
             input.device,
-            (rows, width, parts),
+            (rows, width, multi_parts),
             lambda: (
-                2 * rows * parts * 256
-                + 2 * rows * parts
+                2 * rows * multi_parts * 256
+                + 2 * rows * multi_parts
                 + 6 * rows
                 + rows * width
             ),
@@ -267,7 +357,7 @@ def launch_topk_bf16(
             input,
             output,
             scratch,
-            parts,
+            multi_parts,
             256,
             output_value,
             abort_when_nan_found,
@@ -300,18 +390,19 @@ def launch_topk_fp32(
     topk = output.shape[1]
     dev_idx = _device_index(input.device)
     cap = _device_capability(dev_idx)
-    module = _module()
+    num_sms = _device_sm_count(dev_idx)
+    module = _module(input.device)
     if (
         os.getenv("DEEP_SELECT_MUSA_FP32_TWO_STAGE") == "1"
         and end is None
         and 0 < rows <= 16
-        and 262144 <= width <= 524288
+        and 262144 <= width <= 1048576
         and width % 4 == 0
         and 128 <= topk <= 2048
         and input.is_contiguous()
-        and cap == (3, 1)
+        and cap >= (3, 1)
     ):
-        parts = 8 if rows > 8 and 512 < topk <= 1024 else _TWO_STAGE_PARTS
+        parts = _two_stage_parts(rows, topk, num_sms)
         launch = getattr(module, "topk_fp32_two_stage", None)
         if launch is not None:
             scratch = _get_scratch(
@@ -337,10 +428,9 @@ def launch_topk_fp32(
         and input.is_contiguous()
         and output.stride(1) == 1
         and (output_value is None or output_value.stride(1) == 1)
-        and cap == (3, 1)
+        and cap >= (3, 1)
     ):
-        num_sms = _device_sm_count(dev_idx)
-        threads = 1024 if rows <= 2 else 512
+        threads = 1024 if cap >= (3, 2) or rows <= 2 else 512
         sorted_in_kernel = sort_by_value and topk <= 1024
         max_res = _fp32_persist_max_resident_ctas(
             dev_idx, threads, output.dtype == torch.int32, sorted_in_kernel
@@ -369,25 +459,26 @@ def launch_topk_fp32(
                 )
                 else KernelSortOrder.NONE
             )
+    multi_parts = _multi_cta_parts(width, num_sms, rows)
     if (
         end is None
         and rows <= 8
         and width >= 1048576
         and input.is_contiguous()
+        and multi_parts >= 2
     ):
-        parts = 48
         scratch = _get_scratch(
             _fp32_scratch_cache,
             input.device,
-            (rows, width, parts),
-            lambda: rows * parts * 256 + rows * parts + 7 * rows,
+            (rows, multi_parts),
+            lambda: rows * multi_parts * 256 + rows * multi_parts + 7 * rows,
             dev_idx=dev_idx,
         )
         module.topk_fp32_multi(
             input,
             output,
             scratch,
-            parts,
+            multi_parts,
             256,
             output_value,
             abort_when_nan_found,
@@ -416,7 +507,7 @@ def launch_output_idx_offset(
     offset: torch.Tensor,
     full_length: int,
 ) -> None:
-    _module().output_idx_offset(output, end, offset, full_length)
+    _module(output.device).output_idx_offset(output, end, offset, full_length)
 
 
 def launch_sort_output_fused(
@@ -426,7 +517,9 @@ def launch_sort_output_fused(
     offset: torch.Tensor | None,
     full_length: int,
 ) -> None:
-    _module().sort_output_fused(output, output_value, end, offset, full_length)
+    _module(output.device).sort_output_fused(
+        output, output_value, end, offset, full_length
+    )
 
 
 def topk_native_supported(
@@ -435,11 +528,17 @@ def topk_native_supported(
     return_value: bool,
     sorted_value: bool,
     sorted_index: bool,
-    is_mp31: bool,
+    supports_bitset: bool,
+    device: torch.device | None = None,
 ) -> bool:
     return bool(
-        _module().topk_native_supported(
-            topk, width, return_value, sorted_value, sorted_index, is_mp31
+        _module(device).topk_native_supported(
+            topk,
+            width,
+            return_value,
+            sorted_value,
+            sorted_index,
+            supports_bitset,
         )
     )
 
@@ -451,6 +550,6 @@ def launch_sort_output(
     full_length: int,
     sort_by_value: bool,
 ) -> None:
-    _module().sort_output(
+    _module(output.device).sort_output(
         output, output_value, end, full_length, sort_by_value
     )
