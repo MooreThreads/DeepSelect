@@ -14,7 +14,7 @@
 #include <string>
 #include <type_traits>
 
-namespace {
+namespace deepselect {
 
 constexpr int kMaxTopK = 16384;
 constexpr int kSortOutputSmallCap = 4096;
@@ -2374,11 +2374,28 @@ void topk_fp32_kernel(const float* __restrict__ input,
   float* row_values =
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
   if (row_width <= topk) {
+    if (!return_value && sizeof(OutIndexT) == 4 &&
+        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
+        ((topk & 3) == 0)) {
+      int4* out4 = reinterpret_cast<int4*>(indices);
+      const int n4 = topk >> 2;
+      const int rw = static_cast<int>(row_width);
+      const int fill32 = static_cast<int>(idx_fill);
+      for (int v = tid; v < n4; v += kThreads) {
+        const int p = v << 2;
+        out4[v] = make_int4(
+            (p + 0 < rw) ? (p + 0) : fill32,
+            (p + 1 < rw) ? (p + 1) : fill32,
+            (p + 2 < rw) ? (p + 2) : fill32,
+            (p + 3 < rw) ? (p + 3) : fill32);
+      }
+      return;
+    }
     for (int position = tid; position < topk; position += kThreads) {
-      if (position < row_width)
-        store_topk_result(indices, row_values, return_value, position,
-                          position, row[position]);
-      else {
+      if (position < row_width) {
+        indices[position] = static_cast<OutIndexT>(position);
+        if (return_value) row_values[position] = row[position];
+      } else {
         indices[position] = idx_fill;
         if (return_value) row_values[position] = value_fill;
       }
@@ -3709,6 +3726,531 @@ __device__ __forceinline__ int scan_fp32_survivors_v6(
   return (my_idx - tid) / kThreads;
 }
 
+// 10-bit (1024-bin) warp-parallel threshold selection in 64 groups of 16 bins.
+template <int kThreads>
+__device__ __forceinline__ void block_select_1024(
+    const int* __restrict__ hist, int wanted, int* __restrict__ out_thresh,
+    int* __restrict__ out_remain, int* __restrict__ group_sums) {
+  static_assert(kThreads >= 64, "block_select_1024 requires >= 64 threads");
+  const int tid = static_cast<int>(threadIdx.x);
+  if (tid < 64) {
+    int s = 0;
+    const int base = tid * 16;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) s += hist[base + j];
+    group_sums[tid] = s;
+  }
+  __syncthreads();
+  if (tid < 32) {
+    const int lane = tid;
+    const int g0 = group_sums[lane * 2 + 0];
+    const int g1 = group_sums[lane * 2 + 1];
+    const int lane_sum = g0 + g1;
+    int prefix = lane_sum;
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+      const int other = __shfl_up_sync(0xFFFFFFFFu, prefix, off);
+      if (lane >= off) prefix += other;
+    }
+    const int total = __shfl_sync(0xFFFFFFFFu, prefix, 31);
+    const int target = total - wanted;
+    if (target <= 0) {
+      if (lane == 0) {
+        *out_thresh = 0;
+        *out_remain = hist[0];
+      }
+    } else {
+      int win_g = -1;
+      int win_base = 0;
+      const int base = prefix - lane_sum;
+      if (target > base && target <= prefix) {
+        if (base + g0 >= target) {
+          win_g = lane * 2 + 0;
+          win_base = base;
+        } else {
+          win_g = lane * 2 + 1;
+          win_base = base + g0;
+        }
+      }
+      const uint32_t m = __ballot_sync(0xFFFFFFFFu, win_g >= 0);
+      const int wl = __ffs(m) - 1;
+      win_g = __shfl_sync(0xFFFFFFFFu, win_g, wl);
+      win_base = __shfl_sync(0xFFFFFFFFu, win_base, wl);
+      const int bval = (lane < 16) ? hist[win_g * 16 + lane] : 0;
+      int bp = bval;
+#pragma unroll
+      for (int off = 1; off < 16; off <<= 1) {
+        const int other = __shfl_up_sync(0xFFFFFFFFu, bp, off);
+        if (lane >= off) bp += other;
+      }
+      const int b_run = win_base + bp;
+      const int b_prev = b_run - bval;
+      if (lane < 16 && target > b_prev && target <= b_run) {
+        *out_thresh = win_g * 16 + lane;
+        *out_remain = b_run - target;
+      }
+    }
+  }
+}
+
+// Zero-spill MP32 S6000 10-bit radix TopK with bank-replicated SMEM histogram,
+// optional SMEM key cache (1x HBM read), and warp-ballot emission.
+template <int kThreads, int kHistCopies, bool kCacheKeys, typename OutIndexT,
+          bool kSortByValue>
+__device__ __forceinline__ void topk_fp32_smem_radix10_impl(
+    const float* __restrict__ row, int64_t row_width,
+    OutIndexT* __restrict__ indices, float* __restrict__ row_values,
+    int topk, bool return_value, int* __restrict__ buf,
+    uint32_t* __restrict__ s_keys, int cand_cap,
+    int* __restrict__ sort_scratch) {
+  static_assert(kHistCopies == 2 || kHistCopies == 4,
+                "kHistCopies must be 2 or 4");
+  constexpr int kBins = 1024;
+  constexpr int kShift = 22;
+  constexpr int kHistInts = kBins * kHistCopies;
+  __shared__ int s_gsum[64];
+  __shared__ int s_out_cnt;
+  __shared__ int s_cand_cnt;
+  __shared__ int s_t0;
+  __shared__ int s_ta;
+  __shared__ int s_tb;
+  __shared__ int s_tc;
+  __shared__ int s_rem;
+  __shared__ int s_nan;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int lane = tid & 31;
+  const uint32_t lanes_before = (1u << lane) - 1u;
+  const int copy = tid & (kHistCopies - 1);
+  const int rw = static_cast<int>(row_width);
+
+  // Zero replicated 10-bit histogram via 128-bit stores.
+  {
+    uint4* h4 = reinterpret_cast<uint4*>(buf);
+    constexpr int kHistVec4 = kHistInts / 4;
+    for (int i = tid; i < kHistVec4; i += kThreads) {
+      h4[i] = make_uint4(0u, 0u, 0u, 0u);
+    }
+  }
+  if (tid == 0) {
+    s_out_cnt = 0;
+    s_cand_cnt = 0;
+    s_nan = 0;
+  }
+  __syncthreads();
+
+  // Pass 1: Coalesced uint4 HBM load -> optional SMEM s_keys + replicated 10-bit hist.
+  const bool vec_aligned = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
+  const int nvec = vec_aligned ? (rw >> 2) : 0;
+  const int tail_base = nvec << 2;
+  uint32_t max_abs = 0u;
+
+  if (vec_aligned) {
+    const uint4* vp = reinterpret_cast<const uint4*>(row);
+    for (int v = tid; v < nvec; v += kThreads) {
+      const uint4 w = vp[v];
+      max_abs = u32_max(max_abs, w.x & 0x7FFFFFFFu);
+      max_abs = u32_max(max_abs, w.y & 0x7FFFFFFFu);
+      max_abs = u32_max(max_abs, w.z & 0x7FFFFFFFu);
+      max_abs = u32_max(max_abs, w.w & 0x7FFFFFFFu);
+      const uint32_t k0 = ordered_key_from_bits(w.x);
+      const uint32_t k1 = ordered_key_from_bits(w.y);
+      const uint32_t k2 = ordered_key_from_bits(w.z);
+      const uint32_t k3 = ordered_key_from_bits(w.w);
+      if constexpr (kCacheKeys) {
+        reinterpret_cast<uint4*>(s_keys)[v] = make_uint4(k0, k1, k2, k3);
+      }
+      atomicAdd(&buf[(k0 >> kShift) * kHistCopies + copy], 1);
+      atomicAdd(&buf[(k1 >> kShift) * kHistCopies + copy], 1);
+      atomicAdd(&buf[(k2 >> kShift) * kHistCopies + copy], 1);
+      atomicAdd(&buf[(k3 >> kShift) * kHistCopies + copy], 1);
+    }
+    if (tid < rw - tail_base) {
+      const uint32_t bits = raw_bits(row[tail_base + tid]);
+      max_abs = u32_max(max_abs, bits & 0x7FFFFFFFu);
+      const uint32_t k = ordered_key_from_bits(bits);
+      if constexpr (kCacheKeys) s_keys[tail_base + tid] = k;
+      atomicAdd(&buf[(k >> kShift) * kHistCopies + copy], 1);
+    }
+  } else {
+    for (int idx = tid; idx < rw; idx += kThreads) {
+      const uint32_t bits = raw_bits(row[idx]);
+      max_abs = u32_max(max_abs, bits & 0x7FFFFFFFu);
+      const uint32_t k = ordered_key_from_bits(bits);
+      if constexpr (kCacheKeys) s_keys[idx] = k;
+      atomicAdd(&buf[(k >> kShift) * kHistCopies + copy], 1);
+    }
+  }
+  if (max_abs > 0x7F800000u) atomicAdd(&s_nan, 1);
+  __syncthreads();
+  if (s_nan > 0) {
+    if (tid == 0) indices[0] = static_cast<OutIndexT>(kNanSentinel);
+    return;
+  }
+
+  // Collapse replicated copies race-free into buf[0..kBins-1].
+  {
+    constexpr int kPerT = (kBins + kThreads - 1) / kThreads;
+    int collapsed[kPerT];
+#pragma unroll
+    for (int u = 0; u < kPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kBins) {
+        int s = buf[b * kHistCopies] + buf[b * kHistCopies + 1];
+        if constexpr (kHistCopies == 4) {
+          s += buf[b * kHistCopies + 2] + buf[b * kHistCopies + 3];
+        }
+        collapsed[u] = s;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < kPerT; ++u) {
+      const int b = tid + u * kThreads;
+      if (b < kBins) buf[b] = collapsed[u];
+    }
+    __syncthreads();
+    block_select_1024<kThreads>(buf, topk, &s_t0, &s_rem, s_gsum);
+  }
+  __syncthreads();
+  for (int b = tid; b < 256; b += kThreads) buf[b] = 0;
+  __syncthreads();
+
+  int* hist256 = buf;
+  uint2* cand_buf = reinterpret_cast<uint2*>(buf + 256);
+  const uint32_t t0 = static_cast<uint32_t>(s_t0);
+  const int rem0 = s_rem;
+
+  auto emit_elem = [&](bool valid, int idx, uint32_t key) {
+    const uint32_t p = key >> kShift;
+    const bool is_gt = valid && (p > t0);
+    const uint32_t gm = __ballot_sync(0xFFFFFFFFu, is_gt);
+    if (gm) {
+      int wb = 0;
+      if (lane == 0) wb = atomicAdd(&s_out_cnt, __popc(gm));
+      wb = __shfl_sync(0xFFFFFFFFu, wb, 0);
+      if (is_gt) {
+        const int pos = wb + __popc(gm & lanes_before);
+        if (pos < topk)
+          store_topk_result(indices, row_values, return_value, pos, idx,
+                            value_from_ordered_key(key));
+      }
+    }
+    if (rem0 > 0) {
+      const bool is_eq = valid && (p == t0);
+      const uint32_t em = __ballot_sync(0xFFFFFFFFu, is_eq);
+      if (em) {
+        int cb = 0;
+        if (lane == 0) cb = atomicAdd(&s_cand_cnt, __popc(em));
+        cb = __shfl_sync(0xFFFFFFFFu, cb, 0);
+        if (is_eq) {
+          atomicAdd(&hist256[(key >> 14) & 0xFFu], 1);
+          const int cpos = cb + __popc(em & lanes_before);
+          if (cpos < cand_cap) {
+            cand_buf[cpos] = make_uint2(static_cast<uint32_t>(idx), key);
+          }
+        }
+      }
+    }
+  };
+
+  // Pass 2: Emit > t0 via warp-ballot & collect == t0 ties.
+  if constexpr (kCacheKeys) {
+    const int n_iters = (rw + kThreads - 1) / kThreads;
+    for (int it = 0; it < n_iters; ++it) {
+      const int idx = tid + it * kThreads;
+      const bool valid = idx < rw;
+      emit_elem(valid, idx, valid ? s_keys[idx] : 0u);
+    }
+  } else if (vec_aligned) {
+    const uint4* vp = reinterpret_cast<const uint4*>(row);
+    const int n_viters = (nvec + kThreads - 1) / kThreads;
+    for (int it = 0; it < n_viters; ++it) {
+      const int v = tid + it * kThreads;
+      const bool ok = v < nvec;
+      const uint4 w = ok ? vp[v] : make_uint4(0u, 0u, 0u, 0u);
+      const int bi = v << 2;
+      emit_elem(ok, bi + 0, ordered_key_from_bits(w.x));
+      emit_elem(ok, bi + 1, ordered_key_from_bits(w.y));
+      emit_elem(ok, bi + 2, ordered_key_from_bits(w.z));
+      emit_elem(ok, bi + 3, ordered_key_from_bits(w.w));
+    }
+    if (rw > tail_base) {
+      const bool ok = tid < (rw - tail_base);
+      emit_elem(ok, tail_base + tid,
+                ok ? ordered_key_from_bits(raw_bits(row[tail_base + tid])) : 0u);
+    }
+  } else {
+    const int n_iters = (rw + kThreads - 1) / kThreads;
+    for (int it = 0; it < n_iters; ++it) {
+      const int idx = tid + it * kThreads;
+      const bool ok = idx < rw;
+      emit_elem(ok, idx, ok ? ordered_key_from_bits(raw_bits(row[idx])) : 0u);
+    }
+  }
+  __syncthreads();
+
+  // Pass 3: Resolve remaining 22 bits [21:14], [13:6], [5:0].
+  if (rem0 > 0) {
+    warp_select(hist256, rem0, &s_ta, &s_rem);
+    __syncthreads();
+    const uint32_t ta = static_cast<uint32_t>(s_ta);
+    const int rem_a = s_rem;
+    const int cn = s_cand_cnt;
+
+    if (cn <= cand_cap) {
+      for (int i = tid; i < cn; i += kThreads) {
+        const uint2 item = cand_buf[i];
+        const uint32_t k = item.y;
+        const uint32_t ba = (k >> 14) & 0xFFu;
+        if (ba > ta) {
+          const int pos = atomicAdd(&s_out_cnt, 1);
+          if (pos < topk)
+            store_topk_result(indices, row_values, return_value, pos,
+                              static_cast<int>(item.x),
+                              value_from_ordered_key(k));
+        } else if (rem_a > 0 && ba == ta) {
+          atomicAdd(&hist256[(k >> 6) & 0xFFu], 1);
+        }
+      }
+      __syncthreads();
+      if (rem_a > 0) {
+        warp_select(hist256, rem_a, &s_tb, &s_rem);
+        __syncthreads();
+        const uint32_t tb = static_cast<uint32_t>(s_tb);
+        const int rem_b = s_rem;
+        for (int i = tid; i < cn; i += kThreads) {
+          const uint2 item = cand_buf[i];
+          const uint32_t k = item.y;
+          if (((k >> 14) & 0xFFu) != ta) continue;
+          const uint32_t bb = (k >> 6) & 0xFFu;
+          if (bb > tb) {
+            const int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < topk)
+              store_topk_result(indices, row_values, return_value, pos,
+                                static_cast<int>(item.x),
+                                value_from_ordered_key(k));
+          } else if (rem_b > 0 && bb == tb) {
+            atomicAdd(&hist256[k & 0x3Fu], 1);
+          }
+        }
+        __syncthreads();
+        if (rem_b > 0) {
+          warp_select(hist256, rem_b, &s_tc, &s_rem);
+          __syncthreads();
+          const uint32_t tc = static_cast<uint32_t>(s_tc);
+          for (int i = tid; i < cn; i += kThreads) {
+            const uint2 item = cand_buf[i];
+            const uint32_t k = item.y;
+            if (((k >> 14) & 0xFFu) != ta || ((k >> 6) & 0xFFu) != tb) continue;
+            const uint32_t bc = k & 0x3Fu;
+            if (bc > tc) {
+              const int pos = atomicAdd(&s_out_cnt, 1);
+              if (pos < topk)
+                store_topk_result(indices, row_values, return_value, pos,
+                                  static_cast<int>(item.x),
+                                  value_from_ordered_key(k));
+            } else if (bc == tc) {
+              const int prev = atomicAdd(&s_rem, -1);
+              if (prev > 0)
+                store_topk_result(indices, row_values, return_value,
+                                  topk - prev, static_cast<int>(item.x),
+                                  value_from_ordered_key(k));
+            }
+          }
+        }
+      }
+    } else {
+      auto read_key = [&](int idx) -> uint32_t {
+        if constexpr (kCacheKeys) return s_keys[idx];
+        return ordered_key_from_bits(raw_bits(row[idx]));
+      };
+      for (int idx = tid; idx < rw; idx += kThreads) {
+        const uint32_t k = read_key(idx);
+        if ((k >> kShift) != t0) continue;
+        const uint32_t ba = (k >> 14) & 0xFFu;
+        if (ba > ta) {
+          const int pos = atomicAdd(&s_out_cnt, 1);
+          if (pos < topk)
+            store_topk_result(indices, row_values, return_value, pos, idx,
+                              value_from_ordered_key(k));
+        } else if (rem_a > 0 && ba == ta) {
+          atomicAdd(&hist256[(k >> 6) & 0xFFu], 1);
+        }
+      }
+      __syncthreads();
+      if (rem_a > 0) {
+        warp_select(hist256, rem_a, &s_tb, &s_rem);
+        __syncthreads();
+        const uint32_t tb = static_cast<uint32_t>(s_tb);
+        const int rem_b = s_rem;
+        for (int idx = tid; idx < rw; idx += kThreads) {
+          const uint32_t k = read_key(idx);
+          if ((k >> kShift) != t0 || ((k >> 14) & 0xFFu) != ta) continue;
+          const uint32_t bb = (k >> 6) & 0xFFu;
+          if (bb > tb) {
+            const int pos = atomicAdd(&s_out_cnt, 1);
+            if (pos < topk)
+              store_topk_result(indices, row_values, return_value, pos, idx,
+                                value_from_ordered_key(k));
+          } else if (rem_b > 0 && bb == tb) {
+            atomicAdd(&hist256[k & 0x3Fu], 1);
+          }
+        }
+        __syncthreads();
+        if (rem_b > 0) {
+          warp_select(hist256, rem_b, &s_tc, &s_rem);
+          __syncthreads();
+          const uint32_t tc = static_cast<uint32_t>(s_tc);
+          for (int idx = tid; idx < rw; idx += kThreads) {
+            const uint32_t k = read_key(idx);
+            if ((k >> kShift) != t0 || ((k >> 14) & 0xFFu) != ta ||
+                ((k >> 6) & 0xFFu) != tb)
+              continue;
+            const uint32_t bc = k & 0x3Fu;
+            if (bc > tc) {
+              const int pos = atomicAdd(&s_out_cnt, 1);
+              if (pos < topk)
+                store_topk_result(indices, row_values, return_value, pos, idx,
+                                  value_from_ordered_key(k));
+            } else if (bc == tc) {
+              const int prev = atomicAdd(&s_rem, -1);
+              if (prev > 0)
+                store_topk_result(indices, row_values, return_value,
+                                  topk - prev, idx, value_from_ordered_key(k));
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if constexpr (kSortByValue) {
+    __syncthreads();
+    if (topk > 1 && indices[0] != static_cast<OutIndexT>(kNanSentinel)) {
+      if constexpr (kThreads >= kValueSortBuckets) {
+        sort_selected_row_by_value_impl<OutIndexT, true>(
+            indices, row_values, topk, topk, sort_scratch);
+      } else {
+        sort_selected_row_by_value<OutIndexT>(
+            indices, row_values, topk, topk, sort_scratch);
+      }
+    }
+  }
+}
+
+template <int kThreads, int kHistCopies, int kMaxKeys, bool kCacheKeys,
+          typename OutIndexT, bool kSortByValue>
+__global__ void topk_fp32_smem_radix10_kernel(
+    const float* __restrict__ input, OutIndexT* __restrict__ output,
+    int64_t width, int64_t input_stride, int64_t output_stride,
+    float* __restrict__ values, int64_t value_stride,
+    const int* __restrict__ end_ptr, OutIndexT idx_fill, float value_fill,
+    int topk, bool return_value,
+    const int* __restrict__ begin_ptr = nullptr) {
+#if !defined(__MUSA_ARCH__) || __MUSA_ARCH__ < 320
+  return;
+#else
+  constexpr int kCandCap = 1024;
+  constexpr int kHistInts = 1024 * kHistCopies;
+  constexpr int kPass2Ints = 256 + kCandCap * 2;
+  constexpr int kBufInts = kHistInts > kPass2Ints ? kHistInts : kPass2Ints;
+  union Radix10Smem {
+    struct {
+      uint32_t keys[kCacheKeys ? kMaxKeys : 1];
+      int buf[kBufInts];
+    } sel;
+    int sort_scratch[kValueSortScratchInts];
+  };
+  __shared__ Radix10Smem smem;
+
+  const int tid = static_cast<int>(threadIdx.x);
+  const int row_index = static_cast<int>(blockIdx.x);
+  int64_t row_begin = 0;
+  int64_t row_width = 0;
+  resolve_row_range(row_index, width, begin_ptr, end_ptr, &row_begin,
+                    &row_width);
+  const float* row =
+      input + static_cast<int64_t>(row_index) * input_stride + row_begin;
+  OutIndexT* indices =
+      output + static_cast<int64_t>(row_index) * output_stride;
+  float* row_values =
+      values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
+
+  if (row_width <= topk) {
+    if (!return_value && sizeof(OutIndexT) == 4 &&
+        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
+        ((topk & 3) == 0)) {
+      int4* out4 = reinterpret_cast<int4*>(indices);
+      const int n4 = topk >> 2;
+      const int rw = static_cast<int>(row_width);
+      const int fill32 = static_cast<int>(idx_fill);
+      for (int v = tid; v < n4; v += kThreads) {
+        const int p = v << 2;
+        out4[v] = make_int4(
+            (p + 0 < rw) ? (p + 0) : fill32,
+            (p + 1 < rw) ? (p + 1) : fill32,
+            (p + 2 < rw) ? (p + 2) : fill32,
+            (p + 3 < rw) ? (p + 3) : fill32);
+      }
+      return;
+    }
+    for (int pos = tid; pos < topk; pos += kThreads) {
+      if (pos < row_width) {
+        indices[pos] = static_cast<OutIndexT>(pos);
+        if (return_value) row_values[pos] = row[pos];
+      } else {
+        indices[pos] = idx_fill;
+        if (return_value) row_values[pos] = value_fill;
+      }
+    }
+    if constexpr (kSortByValue) {
+      __syncthreads();
+      const int valid = static_cast<int>(row_width < topk ? row_width : topk);
+      if (valid > 1) {
+        if constexpr (kThreads >= kValueSortBuckets) {
+          sort_selected_row_by_value_impl<OutIndexT, true>(
+              indices, row_values, valid, topk, smem.sort_scratch);
+        } else {
+          sort_selected_row_by_value<OutIndexT>(
+              indices, row_values, valid, topk, smem.sort_scratch);
+        }
+      }
+    }
+    return;
+  }
+
+  topk_fp32_smem_radix10_impl<kThreads, kHistCopies, kCacheKeys, OutIndexT,
+                              kSortByValue>(
+      row, row_width, indices, row_values, topk, return_value, smem.sel.buf,
+      smem.sel.keys, kCandCap, smem.sort_scratch);
+#endif
+}
+
+template <int kThreads, int kHistCopies, int kMaxKeys, bool kCacheKeys,
+          typename OutIndexT>
+void launch_topk_fp32_smem_radix10(
+    const float* input_ptr, OutIndexT* output_ptr, int rows, int64_t width,
+    int64_t input_stride, int64_t output_stride, float* values,
+    int64_t value_stride, const int* end_ptr, OutIndexT idx_fill,
+    float value_fill, int topk, bool return_value, bool sort_by_value,
+    musaStream_t stream, const int* begin_ptr = nullptr) {
+  if (sort_by_value)
+    topk_fp32_smem_radix10_kernel<kThreads, kHistCopies, kMaxKeys, kCacheKeys,
+                                  OutIndexT, true>
+        <<<rows, kThreads, 0, stream>>>(
+            input_ptr, output_ptr, width, input_stride, output_stride, values,
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
+  else
+    topk_fp32_smem_radix10_kernel<kThreads, kHistCopies, kMaxKeys, kCacheKeys,
+                                  OutIndexT, false>
+        <<<rows, kThreads, 0, stream>>>(
+            input_ptr, output_ptr, width, input_stride, output_stride, values,
+            value_stride, end_ptr, idx_fill, value_fill, topk, return_value,
+            begin_ptr);
+}
+
 template <int kThreads, int kPrivSlots, int kOverflowCap, typename OutIndexT,
           bool kSortByValue>
 __global__ __launch_bounds__(
@@ -3775,10 +4317,27 @@ void topk_fp32_sample_survivor_gen_kernel(
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
 
   if (row_width <= topk) {
+    if (!return_value && sizeof(OutIndexT) == 4 &&
+        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
+        ((topk & 3) == 0)) {
+      int4* out4 = reinterpret_cast<int4*>(indices);
+      const int n4 = topk >> 2;
+      const int rw = static_cast<int>(row_width);
+      const int fill32 = static_cast<int>(idx_fill);
+      for (int v = tid; v < n4; v += kThreads) {
+        const int p = v << 2;
+        out4[v] = make_int4(
+            (p + 0 < rw) ? (p + 0) : fill32,
+            (p + 1 < rw) ? (p + 1) : fill32,
+            (p + 2 < rw) ? (p + 2) : fill32,
+            (p + 3 < rw) ? (p + 3) : fill32);
+      }
+      return;
+    }
     for (int pos = tid; pos < topk; pos += kThreads) {
       if (pos < row_width) {
-        store_topk_result(indices, row_values, return_value, pos, pos,
-                          row[pos]);
+        indices[pos] = static_cast<OutIndexT>(pos);
+        if (return_value) row_values[pos] = row[pos];
       } else {
         indices[pos] = idx_fill;
         if (return_value) row_values[pos] = value_fill;
@@ -3792,6 +4351,26 @@ void topk_fp32_sample_survivor_gen_kernel(
             indices, row_values, valid, topk, smem.sort_scratch);
       }
     }
+    return;
+  }
+
+  constexpr int kSmemIntsAvail = kCandCap * 2;
+  constexpr int kFastHistCopies = (kSmemIntsAvail >= 8192) ? 4 : 2;
+  constexpr int kFastBufInts =
+      (1024 * kFastHistCopies > 256 + 1024 * 2) ? (1024 * kFastHistCopies)
+                                                : (256 + 1024 * 2);
+  constexpr int kFastCandCap = (kFastBufInts - 256) / 2;
+  constexpr int kFastMaxKeys =
+      (kSmemIntsAvail - kFastBufInts) > 8192 ? 8192
+                                             : (kSmemIntsAvail - kFastBufInts);
+  if (row_width <= kFastMaxKeys &&
+      (row_width < static_cast<int64_t>(topk) * 4 || row_width <= 8192)) {
+    int* fast_buf = reinterpret_cast<int*>(smem.select.cand);
+    uint32_t* fast_keys = reinterpret_cast<uint32_t*>(fast_buf + kFastBufInts);
+    topk_fp32_smem_radix10_impl<kThreads, kFastHistCopies, true, OutIndexT,
+                                kSortByValue>(
+        row, row_width, indices, row_values, topk, return_value, fast_buf,
+        fast_keys, kFastCandCap, smem.sort_scratch);
     return;
   }
 
@@ -4218,6 +4797,56 @@ int launch_topk_fp32_typed(
         return_value, sort_by_value, stream, begin_ptr);
     return sort_by_value ? kKernelSortByValue : kKernelSortNone;
   }
+  if (is_mp32_plus && width <= 8192) {
+    const int safe_sms = num_sms > 0 ? num_sms : 1;
+    if (width <= 1024) {
+      if (rows <= 2 * safe_sms)
+        launch_topk_fp32_smem_radix10<1024, 4, 1024, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+      else
+        launch_topk_fp32_smem_radix10<128, 2, 1024, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+    } else if (width <= 2048) {
+      if (rows <= 2 * safe_sms) {
+        launch_topk_fp32_smem_radix10<1024, 4, 2048, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+        return fuse_sort ? kKernelSortByValue : kKernelSortNone;
+      }
+      // Large-row Gaussian QSA prefill (W in (1024, 2048]) has higher MP32
+      // occupancy in topk_fp32_kernel<128> (5 KB SMEM -> 16 CTAs/MP).
+      goto fallback_radix8;
+    } else if (width <= 4096) {
+      if (rows <= 2 * safe_sms)
+        launch_topk_fp32_smem_radix10<1024, 4, 4096, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+      else
+        launch_topk_fp32_smem_radix10<256, 4, 4096, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+    } else {
+      if (rows <= 2 * safe_sms)
+        launch_topk_fp32_smem_radix10<1024, 4, 8192, true, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+      else
+        launch_topk_fp32_smem_radix10<256, 4, 1, false, OutIndexT>(
+            input_ptr, output_ptr, rows, width, input_stride, output_stride,
+            values, value_stride, end_ptr, idx_fill, value_fill, topk,
+            return_value, fuse_sort, stream, begin_ptr);
+    }
+    return fuse_sort ? kKernelSortByValue : kKernelSortNone;
+  }
+fallback_radix8:
   const int threads =
       select_threads(rows, width, num_sms, max_threads_per_sm, is_mp32_plus);
   const bool use_compact12 =
@@ -8767,7 +9396,9 @@ void launch_topk_bf16_persist(const at::Tensor& input, at::Tensor& output,
   C10_MUSA_KERNEL_LAUNCH_CHECK();
 }
 
-}  // namespace
+}  // namespace deepselect
+
+using namespace deepselect;
 
 #ifndef DEEP_SELECT_DISABLE_PYBIND
 #define DEEP_SELECT_STRINGIFY_IMPL(arg) #arg
