@@ -9144,37 +9144,45 @@ pybind11::dict fp32_kernel_attrs() {
   const musaFuncAttributes s512u = query_func_attrs(
       reinterpret_cast<const void*>(
           &topk_fp32_sample_survivor_kernel<512, int32_t, false>));
-  const musaFuncAttributes sg256_k2048 = query_func_attrs(
-      reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<512, 13, 768, int32_t, false>));
-  const musaFuncAttributes sg256_k512 = query_func_attrs(
-      reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<512, 11, 512, int32_t, false>));
-  const musaFuncAttributes sg1024_k2048 = query_func_attrs(
-      reinterpret_cast<const void*>(
-          &topk_fp32_sample_survivor_gen_kernel<1024, 10, 2048, int32_t, false>));
-  const musaFuncAttributes bsg256_k2048 = query_func_attrs(
-      reinterpret_cast<const void*>(
-          &topk_bf16_sample_survivor_gen_kernel<512, 13, 768, int32_t>));
-  const musaFuncAttributes bsg256_k512 = query_func_attrs(
-      reinterpret_cast<const void*>(
-          &topk_bf16_sample_survivor_gen_kernel<512, 11, 512, int32_t>));
   pybind11::dict d;
-  d["sg256_k2048_numRegs"] = sg256_k2048.numRegs;
-  d["sg256_k2048_localBytes"] = static_cast<int64_t>(sg256_k2048.localSizeBytes);
-  d["sg256_k2048_sharedBytes"] = static_cast<int64_t>(sg256_k2048.sharedSizeBytes);
-  d["sg256_k512_numRegs"] = sg256_k512.numRegs;
-  d["sg256_k512_localBytes"] = static_cast<int64_t>(sg256_k512.localSizeBytes);
-  d["sg256_k512_sharedBytes"] = static_cast<int64_t>(sg256_k512.sharedSizeBytes);
-  d["sg1024_k2048_numRegs"] = sg1024_k2048.numRegs;
-  d["sg1024_k2048_localBytes"] = static_cast<int64_t>(sg1024_k2048.localSizeBytes);
-  d["sg1024_k2048_sharedBytes"] = static_cast<int64_t>(sg1024_k2048.sharedSizeBytes);
-  d["bsg256_k2048_numRegs"] = bsg256_k2048.numRegs;
-  d["bsg256_k2048_localBytes"] = static_cast<int64_t>(bsg256_k2048.localSizeBytes);
-  d["bsg256_k2048_sharedBytes"] = static_cast<int64_t>(bsg256_k2048.sharedSizeBytes);
-  d["bsg256_k512_numRegs"] = bsg256_k512.numRegs;
-  d["bsg256_k512_localBytes"] = static_cast<int64_t>(bsg256_k512.localSizeBytes);
-  d["bsg256_k512_sharedBytes"] = static_cast<int64_t>(bsg256_k512.sharedSizeBytes);
+  auto record_attrs = [&](const char* prefix, const void* fn) {
+    const musaFuncAttributes fa = query_func_attrs(fn);
+    d[(std::string(prefix) + "_numRegs").c_str()] = fa.numRegs;
+    d[(std::string(prefix) + "_localBytes").c_str()] =
+        static_cast<int64_t>(fa.localSizeBytes);
+    d[(std::string(prefix) + "_sharedBytes").c_str()] =
+        static_cast<int64_t>(fa.sharedSizeBytes);
+  };
+  // Every dispatched MP32 FP32/BF16 sample-survivor tier:
+  record_attrs("sg256_k512", reinterpret_cast<const void*>(
+      &topk_fp32_sample_survivor_gen_kernel<256, 11, 512, int32_t, false>));
+  record_attrs("sg512_k512", reinterpret_cast<const void*>(
+      &topk_fp32_sample_survivor_gen_kernel<512, 11, 512, int32_t, false>));
+  record_attrs("sg1024_k512", reinterpret_cast<const void*>(
+      &topk_fp32_sample_survivor_gen_kernel<1024, 7, 1024, int32_t, false>));
+  record_attrs("sg512_k2048", reinterpret_cast<const void*>(
+      &topk_fp32_sample_survivor_gen_kernel<512, 13, 768, int32_t, false>));
+  record_attrs("sg1024_k2048", reinterpret_cast<const void*>(
+      &topk_fp32_sample_survivor_gen_kernel<1024, 10, 2048, int32_t, false>));
+  record_attrs("bsg256_k512", reinterpret_cast<const void*>(
+      &topk_bf16_sample_survivor_gen_kernel<256, 11, 512, int32_t>));
+  record_attrs("bsg512_k512", reinterpret_cast<const void*>(
+      &topk_bf16_sample_survivor_gen_kernel<512, 11, 512, int32_t>));
+  record_attrs("bsg1024_k512", reinterpret_cast<const void*>(
+      &topk_bf16_sample_survivor_gen_kernel<1024, 7, 1024, int32_t>));
+  record_attrs("bsg512_k2048", reinterpret_cast<const void*>(
+      &topk_bf16_sample_survivor_gen_kernel<512, 13, 768, int32_t>));
+  record_attrs("bsg1024_k2048", reinterpret_cast<const void*>(
+      &topk_bf16_sample_survivor_gen_kernel<1024, 10, 2048, int32_t>));
+  // Every dispatched MP32 SMEM radix10 tier:
+  record_attrs("r10_128_1k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<128, 2, 1024, true, int32_t, false>));
+  record_attrs("r10_256_4k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<256, 4, 4096, true, int32_t, false>));
+  record_attrs("r10_256_l2", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<256, 4, 1, false, int32_t, false>));
+  record_attrs("r10_1024_8k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<1024, 4, 8192, true, int32_t, false>));
   d["numRegs"] = a.numRegs;
   d["localBytes"] = static_cast<int64_t>(a.localSizeBytes);
   d["sharedBytes"] = static_cast<int64_t>(a.sharedSizeBytes);

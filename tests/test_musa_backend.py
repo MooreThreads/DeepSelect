@@ -3572,7 +3572,29 @@ def _run_aot_op_smoke_cases(*, require_op: bool = False) -> None:
         indices_type=torch.int32, sorted_index=True,
         end=end_off, output_idx_offset=idx_off, idx_oob_fill_value=-1,
     )
-    print("AOT op smoke passed (12/12)")
+
+    # 13: AOT per-row begin + end + output_idx_offset (FP32 & BF16)
+    for dt_name, dt in (("fp32", torch.float32), ("bf16", torch.bfloat16)):
+        x_b = torch.randn(4, 16384, dtype=dt, device="musa")
+        beg_b = torch.tensor([0, 3, 17, 4099], dtype=torch.int32, device="musa")
+        end_b = torch.tensor([500, 4099, 10000, 16384], dtype=torch.int32, device="musa")
+        out_b = torch.empty((4, 512), dtype=torch.int32, device="musa")
+        torch.ops.deep_select.topk(
+            x_b, 512, beg_b, end_b, False, True, None, out_b, beg_b,
+            -1, float("-inf"), False, False,
+        )
+        torch.musa.synchronize()
+        xc, oc = x_b.cpu(), out_b.cpu()
+        for r in range(4):
+            b_i, e_i = int(beg_b[r].item()), int(end_b[r].item())
+            valid = min(512, max(0, e_i - b_i))
+            assert (oc[r, valid:] == -1).all(), f"aot_begin_{dt_name} row {r}: pad mismatch"
+            got_idx = oc[r, :valid]
+            assert torch.equal(got_idx, got_idx.sort().values), f"aot_begin_{dt_name} row {r}: unsorted"
+            got_v = xc[r, got_idx.long()].sort(descending=True).values
+            ref_v = torch.topk(xc[r, b_i:e_i], valid, sorted=True).values
+            torch.testing.assert_close(got_v, ref_v, rtol=0, atol=0)
+    print("AOT op smoke passed (13/13)")
 
 
 def _run_capability_dispatch_cases() -> None:
@@ -3775,10 +3797,20 @@ def _run_capability_dispatch_cases() -> None:
 def _run_mp32_generalized_sample_survivor_cases() -> None:
     attrs = musa_cpp._module().fp32_kernel_attrs()
     for prefix, max_smem in (
-        ("sg256_k2048", 65536),
-        ("sg256_k512", 65536),
-        ("bsg256_k2048", 65536),
-        ("bsg256_k512", 65536),
+        ("sg256_k512", 32768),
+        ("sg512_k512", 65536),
+        ("sg1024_k512", 131072),
+        ("sg512_k2048", 65536),
+        ("sg1024_k2048", 131072),
+        ("bsg256_k512", 32768),
+        ("bsg512_k512", 65536),
+        ("bsg1024_k512", 131072),
+        ("bsg512_k2048", 65536),
+        ("bsg1024_k2048", 131072),
+        ("r10_128_1k", 32768),
+        ("r10_256_4k", 65536),
+        ("r10_256_l2", 32768),
+        ("r10_1024_8k", 65536),
     ):
         assert attrs[f"{prefix}_localBytes"] == 0, (prefix, attrs)
         assert attrs[f"{prefix}_sharedBytes"] <= max_smem, (prefix, attrs)
@@ -3789,8 +3821,8 @@ def _run_mp32_generalized_sample_survivor_cases() -> None:
 
     # Confirm the generalized MP32 sample-survivor kernels actually execute.
     for dtype, expected_kernel in (
-        (torch.float32, "topk_fp32_sample_survivor_gen_kernel"),
-        (torch.bfloat16, "topk_bf16_sample_survivor_gen_kernel"),
+        (torch.float32, "deepselect::topk_fp32_sample_survivor_gen_kernel"),
+        (torch.bfloat16, "deepselect::topk_bf16_sample_survivor_gen_kernel"),
     ):
         probe_x = torch.randn((16, 65536), dtype=dtype, device="musa")
         probe_end = torch.full((16,), 65536, dtype=torch.int32, device="musa")
