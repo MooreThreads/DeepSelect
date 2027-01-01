@@ -2342,6 +2342,40 @@ __device__ __forceinline__ void compact_fp32_top12(
 }
 
 template <int kThreads, typename OutIndexT>
+__device__ __forceinline__ void fill_row_le_topk(
+    const float* __restrict__ row, int64_t row_width,
+    OutIndexT* __restrict__ indices, float* __restrict__ row_values,
+    int topk, OutIndexT idx_fill, float value_fill, bool return_value,
+    int tid) {
+  if (!return_value && sizeof(OutIndexT) == 4 &&
+      ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
+      ((topk & 3) == 0)) {
+    int4* out4 = reinterpret_cast<int4*>(indices);
+    const int n4 = topk >> 2;
+    const int rw = static_cast<int>(row_width);
+    const int fill32 = static_cast<int>(idx_fill);
+    for (int v = tid; v < n4; v += kThreads) {
+      const int p = v << 2;
+      out4[v] = make_int4(
+          (p + 0 < rw) ? (p + 0) : fill32,
+          (p + 1 < rw) ? (p + 1) : fill32,
+          (p + 2 < rw) ? (p + 2) : fill32,
+          (p + 3 < rw) ? (p + 3) : fill32);
+    }
+    return;
+  }
+  for (int pos = tid; pos < topk; pos += kThreads) {
+    if (pos < row_width) {
+      indices[pos] = static_cast<OutIndexT>(pos);
+      if (return_value) row_values[pos] = row[pos];
+    } else {
+      indices[pos] = idx_fill;
+      if (return_value) row_values[pos] = value_fill;
+    }
+  }
+}
+
+template <int kThreads, typename OutIndexT>
 __global__ __launch_bounds__(
     kThreads,
     kThreads >= 1024 ? 1 : (kThreads >= 512 ? 2 : (kThreads >= 256 ? 8 : 12)))
@@ -2374,32 +2408,9 @@ void topk_fp32_kernel(const float* __restrict__ input,
   float* row_values =
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
   if (row_width <= topk) {
-    if (!return_value && sizeof(OutIndexT) == 4 &&
-        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
-        ((topk & 3) == 0)) {
-      int4* out4 = reinterpret_cast<int4*>(indices);
-      const int n4 = topk >> 2;
-      const int rw = static_cast<int>(row_width);
-      const int fill32 = static_cast<int>(idx_fill);
-      for (int v = tid; v < n4; v += kThreads) {
-        const int p = v << 2;
-        out4[v] = make_int4(
-            (p + 0 < rw) ? (p + 0) : fill32,
-            (p + 1 < rw) ? (p + 1) : fill32,
-            (p + 2 < rw) ? (p + 2) : fill32,
-            (p + 3 < rw) ? (p + 3) : fill32);
-      }
-      return;
-    }
-    for (int position = tid; position < topk; position += kThreads) {
-      if (position < row_width) {
-        indices[position] = static_cast<OutIndexT>(position);
-        if (return_value) row_values[position] = row[position];
-      } else {
-        indices[position] = idx_fill;
-        if (return_value) row_values[position] = value_fill;
-      }
-    }
+    fill_row_le_topk<kThreads, OutIndexT>(
+        row, row_width, indices, row_values, topk, idx_fill, value_fill,
+        return_value, tid);
     return;
   }
   for (int bin = tid; bin < kRadix; bin += kThreads) histogram[bin] = 0;
@@ -3824,7 +3835,6 @@ __device__ __forceinline__ void topk_fp32_smem_radix10_impl(
   const int copy = tid & (kHistCopies - 1);
   const int rw = static_cast<int>(row_width);
 
-  // Zero replicated 10-bit histogram via 128-bit stores.
   {
     uint4* h4 = reinterpret_cast<uint4*>(buf);
     constexpr int kHistVec4 = kHistInts / 4;
@@ -3839,7 +3849,6 @@ __device__ __forceinline__ void topk_fp32_smem_radix10_impl(
   }
   __syncthreads();
 
-  // Pass 1: Coalesced uint4 HBM load -> optional SMEM s_keys + replicated 10-bit hist.
   const bool vec_aligned = ((reinterpret_cast<uintptr_t>(row) & 15u) == 0u);
   const int nvec = vec_aligned ? (rw >> 2) : 0;
   const int tail_base = nvec << 2;
@@ -3888,7 +3897,6 @@ __device__ __forceinline__ void topk_fp32_smem_radix10_impl(
     return;
   }
 
-  // Collapse replicated copies race-free into buf[0..kBins-1].
   {
     constexpr int kPerT = (kBins + kThreads - 1) / kThreads;
     int collapsed[kPerT];
@@ -3954,7 +3962,6 @@ __device__ __forceinline__ void topk_fp32_smem_radix10_impl(
     }
   };
 
-  // Pass 2: Emit > t0 via warp-ballot & collect == t0 ties.
   if constexpr (kCacheKeys) {
     const int n_iters = (rw + kThreads - 1) / kThreads;
     for (int it = 0; it < n_iters; ++it) {
@@ -3990,7 +3997,6 @@ __device__ __forceinline__ void topk_fp32_smem_radix10_impl(
   }
   __syncthreads();
 
-  // Pass 3: Resolve remaining 22 bits [21:14], [13:6], [5:0].
   if (rem0 > 0) {
     warp_select(hist256, rem0, &s_ta, &s_rem);
     __syncthreads();
@@ -4178,32 +4184,9 @@ __global__ void topk_fp32_smem_radix10_kernel(
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
 
   if (row_width <= topk) {
-    if (!return_value && sizeof(OutIndexT) == 4 &&
-        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
-        ((topk & 3) == 0)) {
-      int4* out4 = reinterpret_cast<int4*>(indices);
-      const int n4 = topk >> 2;
-      const int rw = static_cast<int>(row_width);
-      const int fill32 = static_cast<int>(idx_fill);
-      for (int v = tid; v < n4; v += kThreads) {
-        const int p = v << 2;
-        out4[v] = make_int4(
-            (p + 0 < rw) ? (p + 0) : fill32,
-            (p + 1 < rw) ? (p + 1) : fill32,
-            (p + 2 < rw) ? (p + 2) : fill32,
-            (p + 3 < rw) ? (p + 3) : fill32);
-      }
-      return;
-    }
-    for (int pos = tid; pos < topk; pos += kThreads) {
-      if (pos < row_width) {
-        indices[pos] = static_cast<OutIndexT>(pos);
-        if (return_value) row_values[pos] = row[pos];
-      } else {
-        indices[pos] = idx_fill;
-        if (return_value) row_values[pos] = value_fill;
-      }
-    }
+    fill_row_le_topk<kThreads, OutIndexT>(
+        row, row_width, indices, row_values, topk, idx_fill, value_fill,
+        return_value, tid);
     if constexpr (kSortByValue) {
       __syncthreads();
       const int valid = static_cast<int>(row_width < topk ? row_width : topk);
@@ -4317,32 +4300,9 @@ void topk_fp32_sample_survivor_gen_kernel(
       values ? values + static_cast<int64_t>(row_index) * value_stride : nullptr;
 
   if (row_width <= topk) {
-    if (!return_value && sizeof(OutIndexT) == 4 &&
-        ((reinterpret_cast<uintptr_t>(indices) & 15u) == 0u) &&
-        ((topk & 3) == 0)) {
-      int4* out4 = reinterpret_cast<int4*>(indices);
-      const int n4 = topk >> 2;
-      const int rw = static_cast<int>(row_width);
-      const int fill32 = static_cast<int>(idx_fill);
-      for (int v = tid; v < n4; v += kThreads) {
-        const int p = v << 2;
-        out4[v] = make_int4(
-            (p + 0 < rw) ? (p + 0) : fill32,
-            (p + 1 < rw) ? (p + 1) : fill32,
-            (p + 2 < rw) ? (p + 2) : fill32,
-            (p + 3 < rw) ? (p + 3) : fill32);
-      }
-      return;
-    }
-    for (int pos = tid; pos < topk; pos += kThreads) {
-      if (pos < row_width) {
-        indices[pos] = static_cast<OutIndexT>(pos);
-        if (return_value) row_values[pos] = row[pos];
-      } else {
-        indices[pos] = idx_fill;
-        if (return_value) row_values[pos] = value_fill;
-      }
-    }
+    fill_row_le_topk<kThreads, OutIndexT>(
+        row, row_width, indices, row_values, topk, idx_fill, value_fill,
+        return_value, tid);
     if constexpr (kSortByValue) {
       __syncthreads();
       const int valid = static_cast<int>(row_width < topk ? row_width : topk);
@@ -9174,13 +9134,19 @@ pybind11::dict fp32_kernel_attrs() {
       &topk_bf16_sample_survivor_gen_kernel<512, 13, 768, int32_t>));
   record_attrs("bsg1024_k2048", reinterpret_cast<const void*>(
       &topk_bf16_sample_survivor_gen_kernel<1024, 10, 2048, int32_t>));
-  // Every dispatched MP32 SMEM radix10 tier:
+  // Every dispatched MP32 SMEM radix10 tier (all 7 instantiations):
   record_attrs("r10_128_1k", reinterpret_cast<const void*>(
       &topk_fp32_smem_radix10_kernel<128, 2, 1024, true, int32_t, false>));
   record_attrs("r10_256_4k", reinterpret_cast<const void*>(
       &topk_fp32_smem_radix10_kernel<256, 4, 4096, true, int32_t, false>));
   record_attrs("r10_256_l2", reinterpret_cast<const void*>(
       &topk_fp32_smem_radix10_kernel<256, 4, 1, false, int32_t, false>));
+  record_attrs("r10_1024_1k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<1024, 4, 1024, true, int32_t, false>));
+  record_attrs("r10_1024_2k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<1024, 4, 2048, true, int32_t, false>));
+  record_attrs("r10_1024_4k", reinterpret_cast<const void*>(
+      &topk_fp32_smem_radix10_kernel<1024, 4, 4096, true, int32_t, false>));
   record_attrs("r10_1024_8k", reinterpret_cast<const void*>(
       &topk_fp32_smem_radix10_kernel<1024, 4, 8192, true, int32_t, false>));
   d["numRegs"] = a.numRegs;

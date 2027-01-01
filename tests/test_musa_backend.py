@@ -3810,6 +3810,9 @@ def _run_mp32_generalized_sample_survivor_cases() -> None:
         ("r10_128_1k", 32768),
         ("r10_256_4k", 65536),
         ("r10_256_l2", 32768),
+        ("r10_1024_1k", 32768),
+        ("r10_1024_2k", 32768),
+        ("r10_1024_4k", 65536),
         ("r10_1024_8k", 65536),
     ):
         assert attrs[f"{prefix}_localBytes"] == 0, (prefix, attrs)
@@ -3843,6 +3846,74 @@ def _run_mp32_generalized_sample_survivor_cases() -> None:
             expected_kernel,
             kernel_names,
         )
+
+    # Confirm the MP32 SMEM radix10 tiers execute and match reference across
+    # rows > 2*SM (<128,2,1024>, <256,4,4096>, <256,4,1,false>) & small-batch
+    # (<1024,4,1024/2048/4096/8192>), including row_width <= topk int4 fill.
+    r10_rows = max(300, 2 * torch.musa.get_device_properties(0).multi_processor_count + 32)
+    for rows_n, width_n, k_n in (
+        (r10_rows, 1024, 512),
+        (r10_rows, 4096, 512),
+        (r10_rows, 8192, 512),
+        (8, 1024, 512),
+        (8, 2048, 512),
+        (8, 4096, 512),
+        (8, 8192, 512),
+    ):
+        rx = torch.randn((rows_n, width_n), dtype=torch.float32, device="musa")
+        rbeg = torch.zeros((rows_n,), dtype=torch.int32, device="musa")
+        rend = torch.full((rows_n,), width_n, dtype=torch.int32, device="musa")
+        rbeg[0], rend[0] = 0, 0
+        rbeg[1], rend[1] = 3, min(width_n, 3 + k_n // 2)
+        rbeg[2], rend[2] = 17, min(width_n, 17 + k_n)
+        rbeg[3], rend[3] = 5, width_n
+        with torch.profiler.profile(
+            activities=[torch.profiler.ProfilerActivity.MUSA]
+        ) as prof:
+            _, idx_only = deep_select.topk(
+                rx,
+                k_n,
+                begin=rbeg,
+                end=rend,
+                indices_type=torch.int32,
+                sorted_index=True,
+                idx_oob_fill_value=-1,
+                return_value=False,
+                abort_when_nan_found=False,
+            )
+            torch.musa.synchronize()
+        r10_names = [e.key for e in prof.key_averages() if e.device_time_total > 0]
+        assert any("deepselect::topk_fp32_smem_radix10_kernel" in n for n in r10_names), (
+            (rows_n, width_n, k_n),
+            r10_names,
+        )
+        vals, idx_val = deep_select.topk(
+            rx,
+            k_n,
+            sorted=True,
+            begin=rbeg,
+            end=rend,
+            indices_type=torch.int32,
+            idx_oob_fill_value=-1,
+            return_value=True,
+            abort_when_nan_found=False,
+        )
+        torch.musa.synchronize()
+        rxc, ic, vc, ivc = rx.cpu(), idx_only.cpu(), vals.cpu(), idx_val.cpu()
+        rbc, rec = rbeg.cpu(), rend.cpu()
+        for r in (0, 1, 2, 3, rows_n // 2, rows_n - 1):
+            bi, ei = int(rbc[r].item()), int(rec[r].item())
+            valid = min(k_n, max(0, ei - bi))
+            assert (ic[r, valid:] == -1).all(), (rows_n, width_n, r)
+            assert (ivc[r, valid:] == -1).all(), (rows_n, width_n, r)
+            if valid > 0:
+                gi = ic[r, :valid]
+                assert torch.equal(gi, gi.sort().values)
+                ref_v = torch.topk(rxc[r, bi:ei], valid, sorted=True).values
+                got_v = rxc[r, (gi + bi).long()].sort(descending=True).values
+                torch.testing.assert_close(got_v, ref_v, rtol=0, atol=0)
+                torch.testing.assert_close(vc[r, :valid], ref_v, rtol=0, atol=0)
+        del rx, rbeg, rend, idx_only, vals, idx_val
 
     def _pad_rows(x: torch.Tensor) -> torch.Tensor:
         align = 32 // x.element_size()
