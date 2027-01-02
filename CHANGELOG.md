@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Added
+- MUSA: add per-row inclusive `begin` (`row_starts`) offset support across the
+  MUSA public API, AOT extension (`csrc/musa_api.mu`), all FP32/BF16 selection
+  kernels (including unaligned per-row starts), and sort/offset epilogues.
+- MUSA: add MP32 (`mp_32`, MTT S6000) generalized FP32/BF16 sample-survivor
+  kernels (`k <= 2048`, ragged `[begin, end)`, MUSA Graph compatible) and
+  zero-spill SMEM 10-bit radix fast path (`deepselect::topk_fp32_smem_radix10_kernel`),
+  placing all MUSA TopK kernels under the named `deepselect::` namespace.
 - MUSA: add single-launch FP32 persistent TopK kernel (`topk_fp32_persist_kernel`)
   for small-batch wide rows on S5000 (`mp_31`) with runtime occupancy sizing and
   fused value sorting up to `k <= 1024`.
