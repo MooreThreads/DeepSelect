@@ -301,6 +301,12 @@ def run_case(rows: int, width: int, topk: int, warmup: int, iters: int,
 
 def _summarize_compare(base_path: Path, head_report: dict) -> dict:
     base_report = json.loads(base_path.read_text())
+    for field in ("use_begin", "use_end", "flush_mb"):
+        if base_report.get(field) != head_report.get(field):
+            raise ValueError(
+                f"compare baseline {base_path} mismatch on {field}: "
+                f"base={base_report.get(field)!r} vs head={head_report.get(field)!r}"
+            )
     key_fn = lambda r: (r.get("suite"), r.get("tag"), r.get("dtype"), tuple(r["case"]))
     base_map = {key_fn(r): r for r in base_report["results"]}
     ratios = []

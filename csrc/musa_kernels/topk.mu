@@ -6682,6 +6682,31 @@ void launch_sort_output(
   C10_MUSA_KERNEL_LAUNCH_CHECK();
 }
 
+inline bool compiled_has_mp32_kernels(int device) {
+  constexpr int kMaxCachedDevices = 32;
+  static std::atomic<int> cache[kMaxCachedDevices]{};
+  if (device >= 0 && device < kMaxCachedDevices) {
+    const int cached = cache[device].load(std::memory_order_relaxed);
+    if (cached != 0) return cached > 0;
+  }
+  musaFuncAttributes a{};
+  const musaError_t err = musaFuncGetAttributes(
+      &a, reinterpret_cast<const void*>(
+              &topk_fp32_smem_radix10_kernel<128, 2, 1024, true, int32_t,
+                                             false>));
+  if (err != musaSuccess) {
+    (void)musaGetLastError();
+  }
+  // When built without mp_32 (__MUSA_ARCH__ < 320), topk_fp32_smem_radix10_kernel
+  // compiles to an empty stub (sharedSizeBytes == 0); an mp_32+ image allocates
+  // Radix10Smem so sharedSizeBytes > 0.
+  const bool has_mp32 = (err == musaSuccess) && (a.sharedSizeBytes > 0);
+  if (device >= 0 && device < kMaxCachedDevices) {
+    cache[device].store(has_mp32 ? 1 : -1, std::memory_order_relaxed);
+  }
+  return has_mp32;
+}
+
 int launch_topk_fp32(
     const at::Tensor& input, at::Tensor& output,
     const c10::optional<at::Tensor>& output_value = c10::nullopt,
@@ -6746,7 +6771,8 @@ int launch_topk_fp32(
   get_cached_device_props(input.device().index(), &major, &minor, &num_sms,
                           &max_threads_per_sm);
   const bool supports_bitset = major > 3 || (major == 3 && minor >= 1);
-  const bool is_mp32_plus = major > 3 || (major == 3 && minor >= 2);
+  const bool is_mp32_plus = (major > 3 || (major == 3 && minor >= 2)) &&
+      compiled_has_mp32_kernels(input.device().index());
   const float* input_ptr = input.data_ptr<float>();
   int kernel_sort = kKernelSortNone;
   if (output.scalar_type() == at::kInt)
@@ -6843,7 +6869,8 @@ void launch_topk_bf16(
   int max_threads_per_sm = 0;
   get_cached_device_props(input.device().index(), &major, &minor, &num_sms,
                           &max_threads_per_sm);
-  const bool is_mp32_plus = major > 3 || (major == 3 && minor >= 2);
+  const bool is_mp32_plus = (major > 3 || (major == 3 && minor >= 2)) &&
+      compiled_has_mp32_kernels(input.device().index());
   if (output.scalar_type() == at::kInt)
     launch_topk_bf16_typed(
         input_ptr, output.data_ptr<int32_t>(), rows, width, input_stride,
